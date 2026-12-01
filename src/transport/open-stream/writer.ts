@@ -1,3 +1,4 @@
+import { splitStringByByteSize } from '../oversized-transfer/sender.js';
 import { DEFAULT_OPEN_STREAM_PROBE_TIMEOUT_MS } from './constants.js';
 import type { OpenStreamProgress } from './types.js';
 import {
@@ -35,6 +36,12 @@ export interface OpenStreamWriterOptions {
    */
   preStarted?: boolean;
   /**
+   * Resolves the maximum payload bytes per published chunk, accounting for
+   * the transport envelope. Resolved lazily after `start` and cached.
+   * Without it, each `write` retains the legacy one-chunk behavior.
+   */
+  resolveChunkSizeBytes?: () => Promise<number>;
+  /**
    * Sender-side keepalive (CEP-41). When set, the writer arms an idle timer
    * once it starts streaming and probes the peer with `ping` frames; a peer
    * that never responds within {@link probeTimeoutMs} aborts the stream.
@@ -56,6 +63,8 @@ export class OpenStreamWriter {
   private readonly onAbort?: (reason?: string) => Promise<void>;
   private readonly idleTimeoutMs: number | undefined;
   private readonly probeTimeoutMs: number | undefined;
+  private readonly resolveChunkSizeBytes?: () => Promise<number>;
+  private resolvedChunkSizeBytes?: Promise<number>;
   private progress = 0;
   private chunkIndex = 0;
   private controlNonce = 0;
@@ -77,6 +86,7 @@ export class OpenStreamWriter {
     this.onAbort = options.onAbort;
     this.idleTimeoutMs = options.idleTimeoutMs;
     this.probeTimeoutMs = options.probeTimeoutMs;
+    this.resolveChunkSizeBytes = options.resolveChunkSizeBytes;
     this.externalNextProgress = options.nextProgress;
     this.started = options.preStarted ?? false;
   }
@@ -121,15 +131,19 @@ export class OpenStreamWriter {
         return;
       }
 
-      await this.publishFrame(
-        buildOpenStreamChunkFrame({
-          progressToken: this.progressToken,
-          progress: this.nextProgress(),
-          chunkIndex: this.chunkIndex,
-          data,
-        }),
-      );
-      this.chunkIndex += 1;
+      const chunks = await this.getPayloadChunks(data);
+      for (const chunk of chunks) {
+        if (!this.active) return;
+        await this.publishFrame(
+          buildOpenStreamChunkFrame({
+            progressToken: this.progressToken,
+            progress: this.nextProgress(),
+            chunkIndex: this.chunkIndex,
+            data: chunk,
+          }),
+        );
+        this.chunkIndex += 1;
+      }
     });
   }
 
@@ -357,6 +371,15 @@ export class OpenStreamWriter {
     const pending = this.operationQueue.then(operation);
     this.operationQueue = pending.catch(() => undefined);
     await pending;
+  }
+
+  private async getPayloadChunks(data: string): Promise<string[]> {
+    if (!this.resolveChunkSizeBytes) return [data];
+    this.resolvedChunkSizeBytes ??= this.resolveChunkSizeBytes();
+    const chunkSizeBytes = await this.resolvedChunkSizeBytes;
+    return data.length === 0
+      ? ['']
+      : splitStringByByteSize(data, chunkSizeBytes);
   }
 
   private nextProgress(): number {

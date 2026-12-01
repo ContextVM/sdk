@@ -90,6 +90,8 @@ export interface ApplesauceRelayPoolOptions {
   publishOptions?: Pick<PublishOptions, 'timeout' | 'retries'> & {
     ackMode?: 'first-ack' | 'all';
   };
+  /** Maximum serialized EVENT frame bytes before failing permanently. */
+  maxPublishedEventBytes?: number;
 }
 
 /**
@@ -109,6 +111,7 @@ export class ApplesauceRelayPool implements RelayHandler {
   private static readonly DEFAULT_PUBLISH_ATTEMPT_RETRIES = 1;
   private static readonly PUBLISH_RETRY_INTERVAL_MS = 500;
   private static readonly PUBLISH_ERROR_LOG_INTERVAL_MS = 10_000;
+  private static readonly DEFAULT_MAX_PUBLISHED_EVENT_BYTES = 128 * 1024;
 
   // Reconnect backoff policy (instance-configurable)
   private readonly reconnectBaseDelayMs: number;
@@ -120,6 +123,7 @@ export class ApplesauceRelayPool implements RelayHandler {
   private readonly relayOptions?: ApplesauceRelayPoolOptions['relayOptions'];
   private readonly publishOptions: Pick<PublishOptions, 'timeout' | 'retries'>;
   private readonly publishAckMode: 'first-ack' | 'all';
+  private readonly maxPublishedEventBytes: number;
 
   private static readonly DISCONNECT_CLOSE_TIMEOUT_MS = 2_000;
 
@@ -216,6 +220,9 @@ export class ApplesauceRelayPool implements RelayHandler {
         ApplesauceRelayPool.DEFAULT_PUBLISH_ATTEMPT_RETRIES,
     };
     this.publishAckMode = opts?.publishOptions?.ackMode ?? 'first-ack';
+    this.maxPublishedEventBytes =
+      opts?.maxPublishedEventBytes ??
+      ApplesauceRelayPool.DEFAULT_MAX_PUBLISHED_EVENT_BYTES;
 
     this.relays = relayUrls.map((url) => this.createRelay(url));
     this.relayGroup = new RelayGroup(this.relays);
@@ -258,6 +265,15 @@ export class ApplesauceRelayPool implements RelayHandler {
     event: NostrEvent,
     opts?: { abortSignal?: AbortSignal },
   ): Promise<void> {
+    const publishedEventBytes = new TextEncoder().encode(
+      JSON.stringify(['EVENT', event]),
+    ).byteLength;
+    if (publishedEventBytes > this.maxPublishedEventBytes) {
+      throw new Error(
+        `Published event size ${publishedEventBytes} exceeds configured limit ${this.maxPublishedEventBytes}`,
+      );
+    }
+
     logger.debug('Publishing event', { eventId: event.id, kind: event.kind });
 
     // NOTE: Publishing is intentionally retried indefinitely.

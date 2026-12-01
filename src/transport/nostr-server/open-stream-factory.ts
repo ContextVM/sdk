@@ -32,6 +32,10 @@ export interface ServerOpenStreamFactoryDeps {
     clientPubkey: string,
     notification: JSONRPCMessage,
   ) => Promise<void>;
+  resolveChunkSizeBytes: (
+    clientPubkey: string,
+    progressToken: string,
+  ) => Promise<number>;
   handleResponse: (response: JSONRPCResponse) => Promise<void>;
   sessionStore: SessionStore;
   subscriptionStore: SubscriptionStore;
@@ -267,7 +271,10 @@ export class ServerOpenStreamFactory {
   }
 
   /** Drops the client's token counter once no live sender remains for it. */
-  private pruneOutboundProgress(clientPubkey: string, progressToken: string): void {
+  private pruneOutboundProgress(
+    clientPubkey: string,
+    progressToken: string,
+  ): void {
     const key = ServerOpenStreamFactory.senderKey(clientPubkey, progressToken);
     if ((this.tokenEventIds.get(key)?.size ?? 0) > 0) return;
     const session = this.receiver.getSession(progressToken, clientPubkey);
@@ -504,6 +511,8 @@ export class ServerOpenStreamFactory {
       // frames, so a routed client-started stream stays monotonic.
       nextProgress: () =>
         this.nextOutboundProgress(clientPubkey, progressToken),
+      resolveChunkSizeBytes: () =>
+        this.deps.resolveChunkSizeBytes(clientPubkey, progressToken),
       publishFrame: async (frame) => {
         await this.deps.sendNotification(clientPubkey, {
           jsonrpc: '2.0',

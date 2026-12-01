@@ -12,6 +12,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_LRU_SIZE,
   INITIALIZE_METHOD,
+  CTXVM_MESSAGES_KIND,
 } from '../core/index.js';
 import { LruCache } from '../core/utils/lru-cache.js';
 import {
@@ -42,8 +43,10 @@ import { ServerMetadataStore } from './nostr-client/server-metadata-store.js';
 import { ClientOutboundSender } from './nostr-client/outbound-sender.js';
 import { ClientInboundNotificationDispatcher } from './nostr-client/inbound-notification-dispatcher.js';
 import { ClientEventPipeline } from './nostr-client/event-pipeline.js';
-import { ClientOpenStreamFactory,
-  type ClientOpenStreamHandle,} from './nostr-client/open-stream-factory.js';
+import {
+  ClientOpenStreamFactory,
+  type ClientOpenStreamHandle,
+} from './nostr-client/open-stream-factory.js';
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_OVERSIZED_THRESHOLD,
@@ -146,8 +149,8 @@ export class NostrClientTransport
    */
   public onmessage?: (message: JSONRPCMessage) => void;
   public onmessageWithContext:
-    | ((message: JSONRPCMessage, ctx: MessageContext) => void)
-    | undefined = undefined;
+    ((message: JSONRPCMessage, ctx: MessageContext) => void) | undefined =
+    undefined;
   public onclose?: () => void;
   public onerror?: (error: Error) => void;
 
@@ -236,6 +239,18 @@ export class NostrClientTransport
       openStreamEnabled: this.openStreamEnabled,
       policy: options.openStream?.policy,
       send: this.send.bind(this),
+      resolveChunkSizeBytes: async (progressToken) =>
+        this.resolveSafeOversizedChunkSize({
+          desiredChunkSizeBytes: this.oversizedChunkSize,
+          maxPublishedEventBytes: this.oversizedThreshold,
+          recipientPublicKey: this.serverPubkey,
+          kind: CTXVM_MESSAGES_KIND,
+          progressToken,
+          progress: 2,
+          tags: this.createRecipientTags(this.serverPubkey),
+          giftWrapKind: this.capabilityNegotiator.chooseOutboundGiftWrapKind(),
+          profile: 'open-stream',
+        }),
       logger: this.logger,
       onerror: (error) => this.onerror?.(error),
     });

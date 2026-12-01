@@ -41,6 +41,66 @@ describe('OpenStreamWriter', () => {
     expect(writer.hasStarted).toBe(true);
   });
 
+  test('splits writes into bounded ordered chunks and caches the resolved budget', async () => {
+    const frames: OpenStreamProgress[] = [];
+    let resolveCalls = 0;
+    const writer = new OpenStreamWriter({
+      progressToken: 'token-fragmented',
+      resolveChunkSizeBytes: async (): Promise<number> => {
+        resolveCalls += 1;
+        return 3;
+      },
+      publishFrame: async (frame): Promise<string | undefined> => {
+        frames.push(frame);
+        return undefined;
+      },
+    });
+
+    await writer.write('abcdefgh');
+    await writer.write('ij');
+    await writer.close();
+
+    const chunks = frames.flatMap((frame) =>
+      frame.cvm.frameType === 'chunk' ? [frame.cvm] : [],
+    );
+    expect(chunks.map((frame) => frame.data)).toEqual([
+      'abc',
+      'def',
+      'gh',
+      'ij',
+    ]);
+    expect(chunks.map((frame) => frame.chunkIndex)).toEqual([0, 1, 2, 3]);
+    expect(
+      frames
+        .filter((frame) => frame.cvm.frameType === 'chunk')
+        .map((frame) => frame.progress),
+    ).toEqual([2, 3, 4, 5]);
+    expect(resolveCalls).toBe(1);
+    expect(frames[frames.length - 1]).toMatchObject({
+      cvm: { frameType: 'close', lastChunkIndex: 3 },
+    });
+  });
+
+  test('splits on UTF-8 byte boundaries without corrupting characters', async () => {
+    const frames: OpenStreamProgress[] = [];
+    const writer = new OpenStreamWriter({
+      progressToken: 'token-utf8',
+      resolveChunkSizeBytes: async (): Promise<number> => 4,
+      publishFrame: async (frame): Promise<string | undefined> => {
+        frames.push(frame);
+        return undefined;
+      },
+    });
+
+    await writer.write('a😀b');
+
+    const chunks = frames.flatMap((frame) =>
+      frame.cvm.frameType === 'chunk' ? [frame.cvm] : [],
+    );
+    expect(chunks.map((frame) => frame.data)).toEqual(['a', '😀', 'b']);
+    expect(chunks.map((frame) => frame.data).join('')).toBe('a😀b');
+  });
+
   test('hasStarted becomes true after an explicit start()', async () => {
     const frames: OpenStreamProgress[] = [];
     const writer = new OpenStreamWriter({

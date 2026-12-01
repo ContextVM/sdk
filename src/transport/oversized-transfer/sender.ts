@@ -25,8 +25,8 @@ export function sha256Digest(value: string): string {
   return DIGEST_PREFIX + bytesToHex(sha256(new TextEncoder().encode(value)));
 }
 
-// Splits a string into multiple chunks based on byte size.
-function splitStringByByteSize(str: string, maxBytes: number): string[] {
+/** Splits a string into UTF-8 fragments no larger than `maxBytes`. */
+export function splitStringByByteSize(str: string, maxBytes: number): string[] {
   if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
     throw new Error(`Invalid chunkSizeBytes: ${String(maxBytes)}`);
   }

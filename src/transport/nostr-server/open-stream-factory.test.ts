@@ -60,6 +60,7 @@ function createFactory(options?: { openStreamEnabled?: boolean }): {
     openStreamEnabled: options?.openStreamEnabled ?? true,
     sessionStore,
     correlationStore,
+    resolveChunkSizeBytes: async (): Promise<number> => 48_000,
     sendNotification: async (clientPubkey, notification) => {
       notifications.push({ clientPubkey, notification });
     },
@@ -177,6 +178,7 @@ describe('ServerOpenStreamFactory.releaseUnusedWriter', () => {
         removeSession: (pk: string) => sessions.delete(pk),
       } as unknown as SessionStore,
       correlationStore,
+      resolveChunkSizeBytes: async (): Promise<number> => 48_000,
       sendNotification: async (clientPubkey, notification) => {
         notifications.push({ clientPubkey, notification });
       },
@@ -258,6 +260,7 @@ describe('ServerOpenStreamFactory.getOpenStreams', () => {
       openStreamEnabled: true,
       sessionStore: localSessionStore,
       correlationStore: localCorrelationStore,
+      resolveChunkSizeBytes: async (): Promise<number> => 48_000,
       sendNotification: async () => undefined,
       handleResponse: async () => undefined,
       subscriptionStore: localSubscriptionStore,
@@ -327,7 +330,11 @@ describe('ServerOpenStreamFactory.getOpenStreams', () => {
     const { factory } = createFactory();
 
     const first = factory.createWriterIfEnabled('evt-dup', 'pk-1', 'token-dup');
-    const second = factory.createWriterIfEnabled('evt-dup', 'pk-1', 'token-dup');
+    const second = factory.createWriterIfEnabled(
+      'evt-dup',
+      'pk-1',
+      'token-dup',
+    );
 
     // A duplicate delivery re-enters the inbound path for the same event id;
     // overwriting the reservation would orphan the writer already bound to
