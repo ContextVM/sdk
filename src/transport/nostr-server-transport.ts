@@ -361,6 +361,7 @@ export class NostrServerTransport
     this.openStreamFactory = new ServerOpenStreamFactory({
       openStreamEnabled: this.openStreamEnabled,
       sendNotification: this.sendNotification.bind(this),
+      resolveChunkSizeBytes: this.resolveOpenStreamChunkSizeBytes.bind(this),
       handleResponse: async (response) => {
         await this.outboundResponseRouter.route(response);
       },
@@ -796,6 +797,33 @@ export class NostrServerTransport
     }
     const session = this.sessionStore.getSession(route.clientPubkey);
     this.correlationStore.captureRouteSnapshot(requestEventId, session, ttlMs);
+  }
+
+  /** Resolves a CEP-41 payload budget against the client's actual envelope. */
+  private async resolveOpenStreamChunkSizeBytes(
+    clientPubkey: string,
+    progressToken: string,
+  ): Promise<number> {
+    const session = this.sessionStore.getSession(clientPubkey);
+    if (!session) {
+      throw new Error(`No active session found for client: ${clientPubkey}`);
+    }
+
+    const giftWrapKind = this.capabilityNegotiator.chooseOutboundGiftWrapKind({
+      session,
+    });
+    return this.resolveSafeOversizedChunkSize({
+      desiredChunkSizeBytes: this.oversizedChunkSize,
+      maxPublishedEventBytes: this.oversizedThreshold,
+      recipientPublicKey: clientPubkey,
+      kind: CTXVM_MESSAGES_KIND,
+      progressToken,
+      progress: 2,
+      tags: this.createRecipientTags(clientPubkey),
+      isEncrypted: session.isEncrypted,
+      giftWrapKind,
+      profile: 'open-stream',
+    });
   }
 
   /**

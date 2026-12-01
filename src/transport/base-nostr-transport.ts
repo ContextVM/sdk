@@ -45,6 +45,8 @@ export interface ResolveSafeOversizedChunkSizeParams {
   tags?: NostrEvent['tags'];
   isEncrypted?: boolean;
   giftWrapKind?: number;
+  /** Frame profile to measure. Defaults to CEP-22. */
+  profile?: 'oversized-transfer' | 'open-stream';
 }
 
 /**
@@ -389,10 +391,16 @@ export abstract class BaseNostrTransport {
       method: 'notifications/progress',
       params: {
         progressToken: params.progressToken,
-        progress: params.progress,
+        progress:
+          params.profile === 'open-stream'
+            ? Number.MAX_SAFE_INTEGER
+            : params.progress,
         cvm: {
-          type: 'oversized-transfer',
+          type: params.profile ?? 'oversized-transfer',
           frameType: 'chunk',
+          ...(params.profile === 'open-stream'
+            ? { chunkIndex: Number.MAX_SAFE_INTEGER }
+            : {}),
           data: '\\'.repeat(chunkSizeBytes),
         },
       },

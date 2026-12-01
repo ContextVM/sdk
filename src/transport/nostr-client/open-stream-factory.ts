@@ -17,6 +17,7 @@ export interface ClientOpenStreamFactoryDeps {
   openStreamEnabled: boolean;
   policy?: OpenStreamTransportPolicy;
   send: (message: JSONRPCMessage) => Promise<void>;
+  resolveChunkSizeBytes: (progressToken: string) => Promise<number>;
   logger: Logger;
   onerror?: (error: Error) => void;
 }
@@ -30,6 +31,9 @@ export interface ClientOpenStreamFactoryDeps {
 export class ClientOpenStreamFactory {
   private readonly receiver: OpenStreamReceiver;
   private readonly send: (message: JSONRPCMessage) => Promise<void>;
+  private readonly resolveChunkSizeBytes: (
+    progressToken: string,
+  ) => Promise<number>;
   /**
    * Per-token outbound progress counter. CEP-41 progress sequences are
    * per-sender: the client's start, ping, pong and abort frames for one
@@ -39,6 +43,7 @@ export class ClientOpenStreamFactory {
 
   constructor(deps: ClientOpenStreamFactoryDeps) {
     this.send = deps.send;
+    this.resolveChunkSizeBytes = deps.resolveChunkSizeBytes;
 
     this.receiver = new OpenStreamReceiver({
       maxConcurrentStreams: deps.policy?.maxConcurrentStreams,
@@ -144,6 +149,7 @@ export class ClientOpenStreamFactory {
       progressToken,
       preStarted: true,
       nextProgress: () => this.nextOutboundProgress(progressToken),
+      resolveChunkSizeBytes: () => this.resolveChunkSizeBytes(progressToken),
       publishFrame: async (frame): Promise<string | undefined> => {
         await this.send({
           jsonrpc: '2.0',

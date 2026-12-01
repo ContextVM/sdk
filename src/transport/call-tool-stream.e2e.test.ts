@@ -32,6 +32,7 @@ function createOpenStreamFixture(options?: {
   idleTimeoutMs?: number;
   probeTimeoutMs?: number;
   closeGracePeriodMs?: number;
+  encryptionMode?: EncryptionMode;
 }): {
   relayHub: MockRelayHub;
   server: McpServer;
@@ -53,7 +54,7 @@ function createOpenStreamFixture(options?: {
   const serverTransport = new NostrServerTransport({
     signer: new PrivateKeySigner(serverPrivateKey),
     relayHandler: relayHub.createRelayHandler(),
-    encryptionMode: EncryptionMode.DISABLED,
+    encryptionMode: options?.encryptionMode ?? EncryptionMode.DISABLED,
     openStream: {
       enabled: true,
       policy: {
@@ -68,7 +69,7 @@ function createOpenStreamFixture(options?: {
     signer: new PrivateKeySigner(clientPrivateKey),
     relayHandler: relayHub.createRelayHandler(),
     serverPubkey: serverPublicKey,
-    encryptionMode: EncryptionMode.DISABLED,
+    encryptionMode: options?.encryptionMode ?? EncryptionMode.DISABLED,
     openStream: {
       enabled: true,
       policy: {
@@ -236,6 +237,58 @@ describe('callToolStream end-to-end', () => {
 
     await cleanupOpenStreamFixture({ client, server, relayHub });
   }, 15_000);
+
+  for (const encryptionMode of [
+    EncryptionMode.DISABLED,
+    EncryptionMode.OPTIONAL,
+  ]) {
+    test(`keeps large stream chunks within the published event budget (${encryptionMode})`, async () => {
+      const { relayHub, server, client, serverTransport, clientTransport } =
+        createOpenStreamFixture({ encryptionMode });
+      const payload = '\\'.repeat(150_000);
+
+      server.registerTool(
+        'largeStream',
+        {
+          description: 'Streams a payload larger than one relay event.',
+          inputSchema: {},
+        },
+        async (_input, extra) => {
+          const stream = getOpenStreamWriter(extra);
+          await stream.write(payload);
+          await stream.close();
+          return { content: [], structuredContent: { done: true } };
+        },
+      );
+
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const call = await callToolStream({
+        client,
+        transport: clientTransport,
+        name: 'largeStream',
+        arguments: {},
+      });
+
+      let received = '';
+      let chunkCount = 0;
+      for await (const chunk of call.stream) {
+        received += chunk.value;
+        chunkCount += 1;
+      }
+      await call.result;
+
+      expect(received).toBe(payload);
+      expect(chunkCount).toBeGreaterThan(1);
+      for (const event of relayHub.getEvents()) {
+        expect(
+          new TextEncoder().encode(JSON.stringify(event)).byteLength,
+        ).toBeLessThanOrEqual(48_000);
+      }
+
+      await cleanupOpenStreamFixture({ client, server, relayHub });
+    }, 15_000);
+  }
 
   test('delays the final tool result until the stream closes', async () => {
     const { relayHub, server, client, serverTransport, clientTransport } =

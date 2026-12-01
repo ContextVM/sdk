@@ -25,6 +25,7 @@ describe('ClientOpenStreamFactory', () => {
     const published: Array<Record<string, unknown>> = [];
     const factory = new ClientOpenStreamFactory({
       openStreamEnabled: true,
+      resolveChunkSizeBytes: async (): Promise<number> => 48_000,
       send: async (message: JSONRPCMessage) => {
         const { method, params } = message as {
           method: string;
@@ -92,6 +93,7 @@ describe('ClientOpenStreamFactory', () => {
   test('a failed start publish terminates the session instead of leaking it', async () => {
     const factory = new ClientOpenStreamFactory({
       openStreamEnabled: true,
+      resolveChunkSizeBytes: async (): Promise<number> => 48_000,
       send: async (): Promise<void> => {
         throw new Error('relay unavailable');
       },

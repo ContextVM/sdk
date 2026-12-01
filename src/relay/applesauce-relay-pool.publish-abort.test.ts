@@ -76,6 +76,25 @@ describe('ApplesauceRelayPool publish cancellation (regression)', () => {
     ]);
   });
 
+  test('publish() rejects an oversized EVENT frame without retrying', async () => {
+    const pool = new ApplesauceRelayPool(['ws://example.invalid'], {
+      maxPublishedEventBytes: 1_024,
+    });
+    let publishAttemptCount = 0;
+    injectFakeRelays(pool, [
+      async () => {
+        publishAttemptCount += 1;
+        return { ok: true };
+      },
+    ]);
+    const event = { ...makeEvent('o'), content: 'x'.repeat(1_024) };
+
+    await expect(pool.publish(event)).rejects.toThrow(
+      /exceeds configured limit/,
+    );
+    expect(publishAttemptCount).toBe(0);
+  });
+
   test('publish() stops retrying after abortSignal is aborted (prevents zombie loops)', async () => {
     const pool = new ApplesauceRelayPool(['ws://example.invalid']);
 
