@@ -274,8 +274,52 @@ export class ServerInboundCoordinator {
               : 'transparent',
           );
         } else {
-          session.requestedPaymentInteraction = 'transparent';
-          applyEffective('transparent');
+          // CEP-8: an unsupported payment_interaction value MUST be rejected
+          // with -32602 Invalid params and MUST leave the session's effective
+          // mode unchanged. Notifications have no reply target, so only skip
+          // applying the unknown mode.
+          if (isJSONRPCRequest(inboundMessage)) {
+            const supported: PaymentInteractionMode[] =
+              serverSupportsExplicitGating
+                ? ['transparent', 'explicit_gating']
+                : ['transparent'];
+            const errorResponse: JSONRPCErrorResponse = {
+              jsonrpc: '2.0',
+              id: inboundMessage.id,
+              error: {
+                code: UNSUPPORTED_PAYMENT_INTERACTION_ERROR_CODE,
+                message: `Unsupported payment_interaction mode: ${String(mode)}`,
+                data: {
+                  requested: mode,
+                  supported,
+                },
+              },
+            };
+            const tags = this.deps.createResponseTags(event.pubkey, event.id);
+            this.deps
+              .sendMcpMessage(
+                errorResponse,
+                event.pubkey,
+                CTXVM_MESSAGES_KIND,
+                tags,
+                isEncrypted,
+                undefined,
+                mirrorRequestWrapKind(
+                  isEncrypted,
+                  this.deps.giftWrapMode,
+                  wrapKind,
+                ),
+              )
+              .catch((err) => {
+                this.deps.logger.error(
+                  'Failed to send unknown payment_interaction error response',
+                  {
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+              });
+            return;
+          }
         }
       }
 

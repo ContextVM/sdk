@@ -1,11 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import type { JSONRPCRequest } from '@contextvm/mcp-sdk/types.js';
+import type {
+  JSONRPCMessage,
+  JSONRPCRequest,
+} from '@contextvm/mcp-sdk/types.js';
 import { isJSONRPCRequest } from '@contextvm/mcp-sdk/types.js';
 import type { NostrEvent } from 'nostr-tools';
+import { NOSTR_TAGS } from '../../core/constants.js';
 import type { Logger } from '../../core/utils/logger.js';
 import { GiftWrapMode } from '../../core/interfaces.js';
 import { sleep } from '../../core/utils/utils.js';
 import type { InboundMiddlewareFn } from '../middleware.js';
+import type { PaymentInteractionPolicy } from '../../payments/types.js';
 import { AuthorizationPolicy } from './authorization-policy.js';
 import { CorrelationStore } from './correlation-store.js';
 import {
@@ -50,10 +55,14 @@ function subscriptionRequest(
 function createCoordinator(options?: {
   authorizationPolicy?: AuthorizationPolicy;
   inboundMiddlewares?: InboundMiddlewareFn[];
+  supportedPaymentInteraction?: PaymentInteractionPolicy;
+  sendMcpMessage?: ServerInboundCoordinatorDeps['sendMcpMessage'];
+  forwardMessage?: ServerInboundCoordinatorDeps['forwardMessage'];
 }): {
   coordinator: ServerInboundCoordinator;
   subscriptions: SubscriptionStore;
   correlationStore: CorrelationStore;
+  sessionStore: SessionStore;
 } {
   const sessionStore = new SessionStore();
   const correlationStore = new CorrelationStore();
@@ -75,17 +84,19 @@ function createCoordinator(options?: {
     oversizedEnabled: false,
     openStreamEnabled: false,
     giftWrapMode: GiftWrapMode.OPTIONAL,
-    sendMcpMessage: async () => 'event-id',
+    supportedPaymentInteraction: options?.supportedPaymentInteraction,
+    sendMcpMessage: options?.sendMcpMessage ?? (async () => 'event-id'),
     createResponseTags: () => [],
     getOrCreateClientSession: (pk, isEncrypted) =>
       sessionStore.getOrCreateSession(pk, isEncrypted)[0],
-    forwardMessage: async () => true,
+    forwardMessage: options?.forwardMessage ?? (async () => true),
     logger: testLogger,
   };
   return {
     coordinator: new ServerInboundCoordinator(deps),
     subscriptions,
     correlationStore,
+    sessionStore,
   };
 }
 
@@ -183,5 +194,138 @@ describe('ServerInboundCoordinator resource subscriptions', () => {
     await sleep(0);
 
     expect(subscriptions.getSubscribers(resourceUri)).toEqual(new Set());
+  });
+});
+
+describe('ServerInboundCoordinator payment_interaction', () => {
+  test('rejects unknown payment_interaction on a request with -32602 and keeps explicit_gating', async () => {
+    const sent: JSONRPCMessage[] = [];
+    let forwarded = 0;
+    const { coordinator, sessionStore } = createCoordinator({
+      supportedPaymentInteraction: 'optional',
+      sendMcpMessage: async (msg) => {
+        sent.push(msg);
+        return 'event-id';
+      },
+      forwardMessage: async () => {
+        forwarded += 1;
+        return true;
+      },
+    });
+
+    const [session] = sessionStore.getOrCreateSession(clientPubkey, false);
+    session.requestedPaymentInteraction = 'explicit_gating';
+    session.effectivePaymentInteraction = 'explicit_gating';
+
+    const event = {
+      ...requestEvent('d'.repeat(64)),
+      tags: [[NOSTR_TAGS.PAYMENT_INTERACTION, 'bogus']],
+    };
+
+    await coordinator.authorizeAndProcessEvent(
+      event,
+      false,
+      subscriptionRequest('req-bogus', 'tools/call', resourceUri),
+    );
+    await sleep(0);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      jsonrpc: '2.0',
+      id: 'req-bogus',
+      error: {
+        code: -32602,
+        data: {
+          requested: 'bogus',
+          supported: ['transparent', 'explicit_gating'],
+        },
+      },
+    });
+    expect(forwarded).toBe(0);
+    expect(session.effectivePaymentInteraction).toBe('explicit_gating');
+    expect(session.requestedPaymentInteraction).toBe('explicit_gating');
+  });
+
+  test('ignores unknown payment_interaction on a notification without changing the session', async () => {
+    const sent: JSONRPCMessage[] = [];
+    let forwarded = 0;
+    const { coordinator, sessionStore } = createCoordinator({
+      supportedPaymentInteraction: 'optional',
+      sendMcpMessage: async (msg) => {
+        sent.push(msg);
+        return 'event-id';
+      },
+      forwardMessage: async () => {
+        forwarded += 1;
+        return true;
+      },
+    });
+
+    const [session] = sessionStore.getOrCreateSession(clientPubkey, false);
+    session.requestedPaymentInteraction = 'explicit_gating';
+    session.effectivePaymentInteraction = 'explicit_gating';
+
+    const event = {
+      ...requestEvent('e'.repeat(64)),
+      tags: [[NOSTR_TAGS.PAYMENT_INTERACTION, 'bogus']],
+    };
+
+    await coordinator.authorizeAndProcessEvent(event, false, {
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { requestId: 'req-1' },
+    });
+    await sleep(0);
+
+    expect(sent).toHaveLength(0);
+    expect(forwarded).toBe(1);
+    expect(session.effectivePaymentInteraction).toBe('explicit_gating');
+    expect(session.requestedPaymentInteraction).toBe('explicit_gating');
+  });
+
+  test('keeps negotiated mode after rejecting an unknown value', async () => {
+    const sent: JSONRPCMessage[] = [];
+    const modes: Array<string | undefined> = [];
+    const { coordinator } = createCoordinator({
+      supportedPaymentInteraction: 'optional',
+      sendMcpMessage: async (msg) => {
+        sent.push(msg);
+        return 'event-id';
+      },
+      inboundMiddlewares: [
+        async (message, ctx, forward) => {
+          modes.push(ctx.paymentInteraction);
+          await forward(message);
+        },
+      ],
+    });
+    const tagged = (id: string, mode: string): NostrEvent => ({
+      ...requestEvent(id),
+      tags: [[NOSTR_TAGS.PAYMENT_INTERACTION, mode]],
+    });
+
+    await coordinator.authorizeAndProcessEvent(
+      tagged('a'.repeat(64), 'explicit_gating'),
+      false,
+      subscriptionRequest('req-a', 'tools/call', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      tagged('b'.repeat(64), 'bogus'),
+      false,
+      subscriptionRequest('req-b', 'tools/call', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent('c'.repeat(64)),
+      false,
+      subscriptionRequest('req-c', 'tools/call', resourceUri),
+    );
+    await sleep(0);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      id: 'req-b',
+      error: { code: -32602, data: { requested: 'bogus' } },
+    });
+    expect(modes).toEqual(['explicit_gating', 'explicit_gating']);
   });
 });
