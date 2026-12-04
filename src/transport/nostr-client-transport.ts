@@ -473,6 +473,11 @@ export class NostrClientTransport
     return this.correlationStore.getPendingRequest(eventId);
   }
 
+  /** Releases correlation for every wire retry of a terminal caller request. */
+  public forgetPendingRequestsForRequestId(requestId: string | number): void {
+    this.correlationStore.removeRequestsForRequestId(requestId);
+  }
+
   /**
    * Returns the CEP-41 stream session for a progress token, creating it lazily if needed.
    */
