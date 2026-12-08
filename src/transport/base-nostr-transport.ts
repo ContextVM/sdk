@@ -214,6 +214,17 @@ export abstract class BaseNostrTransport {
       const unsubscribe = await this.relayHandler.subscribe(
         filters,
         (event) => {
+          // Bound queued payloads before decryption and JSON/schema parsing.
+          // CEP-22 transfers arrive as separate, bounded chunk events.
+          const maxContentBytes = 1024 * 1024;
+          // UTF-8 needs at most 3 bytes per UTF-16 unit, so only measure
+          // payloads that could actually exceed the limit.
+          if (
+            event.content.length > maxContentBytes / 3 &&
+            new TextEncoder().encode(event.content).byteLength > maxContentBytes
+          ) {
+            return;
+          }
           this.taskQueue.add(async () => {
             try {
               await onEvent(event);
