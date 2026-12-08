@@ -192,14 +192,23 @@ export class ServerInboundCoordinator {
           typeof tag[1] === 'string',
       );
 
+      const requestedMode = paymentInteractionTag?.[1];
+      const isUnsupportedMode =
+        requestedMode !== undefined &&
+        requestedMode !== 'transparent' &&
+        requestedMode !== 'explicit_gating';
+
       // CEP-8 renegotiation: a fresh `initialize` request signals a new session
       // negotiation (stateful clients send it on every reconnect). Clear any
       // previously established payment-interaction state so the block below
       // re-derives the effective mode from this request's tags. Pure-stateless
       // clients never send `initialize`; they rely on the upsert path below.
+      // An unsupported mode is a rejected upsert: CEP-8 requires the session's
+      // effective mode to be left unchanged, so it must not reset state either.
       if (
         isJSONRPCRequest(mcpMessage) &&
-        mcpMessage.method === INITIALIZE_METHOD
+        mcpMessage.method === INITIALIZE_METHOD &&
+        !isUnsupportedMode
       ) {
         session.requestedPaymentInteraction = undefined;
         session.effectivePaymentInteraction = undefined;
@@ -274,8 +283,52 @@ export class ServerInboundCoordinator {
               : 'transparent',
           );
         } else {
-          session.requestedPaymentInteraction = 'transparent';
-          applyEffective('transparent');
+          // CEP-8: an unsupported payment_interaction value MUST be rejected
+          // with -32602 Invalid params and MUST leave the session's effective
+          // mode unchanged. Notifications have no reply target, so only skip
+          // applying the unknown mode.
+          if (isJSONRPCRequest(inboundMessage)) {
+            const supported: PaymentInteractionMode[] =
+              serverSupportsExplicitGating
+                ? ['transparent', 'explicit_gating']
+                : ['transparent'];
+            const errorResponse: JSONRPCErrorResponse = {
+              jsonrpc: '2.0',
+              id: inboundMessage.id,
+              error: {
+                code: UNSUPPORTED_PAYMENT_INTERACTION_ERROR_CODE,
+                message: `Unsupported payment_interaction mode: ${String(mode)}`,
+                data: {
+                  requested: mode,
+                  supported,
+                },
+              },
+            };
+            const tags = this.deps.createResponseTags(event.pubkey, event.id);
+            this.deps
+              .sendMcpMessage(
+                errorResponse,
+                event.pubkey,
+                CTXVM_MESSAGES_KIND,
+                tags,
+                isEncrypted,
+                undefined,
+                mirrorRequestWrapKind(
+                  isEncrypted,
+                  this.deps.giftWrapMode,
+                  wrapKind,
+                ),
+              )
+              .catch((err) => {
+                this.deps.logger.error(
+                  'Failed to send unknown payment_interaction error response',
+                  {
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                );
+              });
+            return;
+          }
         }
       }
 
