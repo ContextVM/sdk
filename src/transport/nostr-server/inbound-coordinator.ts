@@ -192,14 +192,23 @@ export class ServerInboundCoordinator {
           typeof tag[1] === 'string',
       );
 
+      const requestedMode = paymentInteractionTag?.[1];
+      const isUnsupportedMode =
+        requestedMode !== undefined &&
+        requestedMode !== 'transparent' &&
+        requestedMode !== 'explicit_gating';
+
       // CEP-8 renegotiation: a fresh `initialize` request signals a new session
       // negotiation (stateful clients send it on every reconnect). Clear any
       // previously established payment-interaction state so the block below
       // re-derives the effective mode from this request's tags. Pure-stateless
       // clients never send `initialize`; they rely on the upsert path below.
+      // An unsupported mode is a rejected upsert: CEP-8 requires the session's
+      // effective mode to be left unchanged, so it must not reset state either.
       if (
         isJSONRPCRequest(mcpMessage) &&
-        mcpMessage.method === INITIALIZE_METHOD
+        mcpMessage.method === INITIALIZE_METHOD &&
+        !isUnsupportedMode
       ) {
         session.requestedPaymentInteraction = undefined;
         session.effectivePaymentInteraction = undefined;

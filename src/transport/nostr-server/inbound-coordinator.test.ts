@@ -328,4 +328,85 @@ describe('ServerInboundCoordinator payment_interaction', () => {
     });
     expect(modes).toEqual(['explicit_gating', 'explicit_gating']);
   });
+
+  test('keeps negotiated mode when initialize carries an unknown payment_interaction', async () => {
+    const sent: JSONRPCMessage[] = [];
+    const modes: Array<string | undefined> = [];
+    const { coordinator } = createCoordinator({
+      supportedPaymentInteraction: 'optional',
+      sendMcpMessage: async (msg) => {
+        sent.push(msg);
+        return 'event-id';
+      },
+      inboundMiddlewares: [
+        async (message, ctx, forward) => {
+          modes.push(ctx.paymentInteraction);
+          await forward(message);
+        },
+      ],
+    });
+    const tagged = (id: string, mode: string): NostrEvent => ({
+      ...requestEvent(id),
+      tags: [[NOSTR_TAGS.PAYMENT_INTERACTION, mode]],
+    });
+
+    await coordinator.authorizeAndProcessEvent(
+      tagged('a'.repeat(64), 'explicit_gating'),
+      false,
+      subscriptionRequest('req-a', 'tools/call', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      tagged('b'.repeat(64), 'bogus'),
+      false,
+      subscriptionRequest('req-b', 'initialize', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent('c'.repeat(64)),
+      false,
+      subscriptionRequest('req-c', 'tools/call', resourceUri),
+    );
+    await sleep(0);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      id: 'req-b',
+      error: { code: -32602, data: { requested: 'bogus' } },
+    });
+    expect(modes).toEqual(['explicit_gating', 'explicit_gating']);
+  });
+
+  test('still renegotiates on initialize without a payment_interaction tag', async () => {
+    const modes: Array<string | undefined> = [];
+    const { coordinator } = createCoordinator({
+      supportedPaymentInteraction: 'optional',
+      inboundMiddlewares: [
+        async (message, ctx, forward) => {
+          modes.push(ctx.paymentInteraction);
+          await forward(message);
+        },
+      ],
+    });
+
+    await coordinator.authorizeAndProcessEvent(
+      {
+        ...requestEvent('a'.repeat(64)),
+        tags: [[NOSTR_TAGS.PAYMENT_INTERACTION, 'explicit_gating']],
+      },
+      false,
+      subscriptionRequest('req-a', 'tools/call', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent('b'.repeat(64)),
+      false,
+      subscriptionRequest('req-b', 'initialize', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent('c'.repeat(64)),
+      false,
+      subscriptionRequest('req-c', 'tools/call', resourceUri),
+    );
+    await sleep(0);
+
+    expect(modes).toEqual(['explicit_gating', 'transparent', 'transparent']);
+  });
 });
