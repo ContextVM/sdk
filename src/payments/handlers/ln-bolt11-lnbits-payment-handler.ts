@@ -1,4 +1,5 @@
 import type { PaymentHandler, PaymentHandlerRequest } from '../types.js';
+import { assertBolt11Amount, type Bolt11Network } from '../bolt11.js';
 import { PMI_BITCOIN_LIGHTNING_BOLT11 } from '../pmis.js';
 import { encodeBase64 } from '../../core/utils/base64.js';
 
@@ -9,6 +10,8 @@ export interface LnBolt11LnbitsPaymentHandlerOptions {
   lnbitsAdminKey: string;
   /** Optional HTTP Basic Auth credentials (`user:password`) for proxied instances. */
   lnbitsBasicAuth?: string;
+  /** Refuse invoices that target another network. */
+  network?: Bolt11Network;
 }
 
 /**
@@ -22,8 +25,10 @@ export class LnBolt11LnbitsPaymentHandler implements PaymentHandler {
   private readonly lnbitsUrl: string;
   private readonly lnbitsAdminKey: string;
   private readonly lnbitsBasicAuth?: string;
+  private readonly network?: Bolt11Network;
 
   public constructor(options: LnBolt11LnbitsPaymentHandlerOptions) {
+    this.network = options.network;
     this.lnbitsUrl = options.lnbitsUrl.replace(/\/+$/, '');
     this.lnbitsAdminKey = options.lnbitsAdminKey;
     this.lnbitsBasicAuth = options.lnbitsBasicAuth;
@@ -41,7 +46,18 @@ export class LnBolt11LnbitsPaymentHandler implements PaymentHandler {
     return headers;
   }
 
+  /** Declines, before any wallet action, invoices that do not encode the offered amount. */
+  public canHandle(req: PaymentHandlerRequest): boolean {
+    try {
+      this.assertPayable(req);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async handle(req: PaymentHandlerRequest): Promise<void> {
+    this.assertPayable(req);
     const response = await fetch(`${this.lnbitsUrl}/api/v1/payments`, {
       method: 'POST',
       headers: this.buildHeaders(),
@@ -63,5 +79,12 @@ export class LnBolt11LnbitsPaymentHandler implements PaymentHandler {
     if (!result.payment_hash) {
       throw new Error('LNbits payment returned no payment_hash');
     }
+  }
+
+  private assertPayable(req: PaymentHandlerRequest): void {
+    assertBolt11Amount(req.pay_req, {
+      amountSats: req.amount,
+      network: this.network,
+    });
   }
 }

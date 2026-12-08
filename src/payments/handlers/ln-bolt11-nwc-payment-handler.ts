@@ -1,5 +1,6 @@
 import type { RelayHandler } from '../../core/interfaces.js';
 import type { PaymentHandler, PaymentHandlerRequest } from '../types.js';
+import { assertBolt11Amount, type Bolt11Network } from '../bolt11.js';
 import { PMI_BITCOIN_LIGHTNING_BOLT11 } from '../pmis.js';
 import { parseNwcConnectionString } from '../nip47/connection.js';
 import { NwcClient } from '../nip47/nwc-client.js';
@@ -12,6 +13,8 @@ export interface LnBolt11NwcPaymentHandlerOptions {
   relayHandler?: RelayHandler;
   /** Per-payment response timeout. @default 60_000 */
   responseTimeoutMs?: number;
+  /** Refuse invoices that target another network. */
+  network?: Bolt11Network;
 }
 
 /**
@@ -21,9 +24,11 @@ export class LnBolt11NwcPaymentHandler implements PaymentHandler {
   public readonly pmi = PMI_BITCOIN_LIGHTNING_BOLT11;
 
   private readonly nwc: NwcClient;
+  private readonly network?: Bolt11Network;
 
   public constructor(options: LnBolt11NwcPaymentHandlerOptions) {
     const connection = parseNwcConnectionString(options.nwcConnectionString);
+    this.network = options.network;
     const relayHandler =
       options.relayHandler ?? new ApplesauceRelayPool([...connection.relays]);
 
@@ -34,7 +39,18 @@ export class LnBolt11NwcPaymentHandler implements PaymentHandler {
     });
   }
 
+  /** Declines, before any wallet action, invoices that do not encode the offered amount. */
+  public canHandle(req: PaymentHandlerRequest): boolean {
+    try {
+      this.assertPayable(req);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async handle(req: PaymentHandlerRequest): Promise<void> {
+    this.assertPayable(req);
     const response = await this.nwc.request({
       method: 'pay_invoice',
       resultType: 'pay_invoice',
@@ -51,5 +67,12 @@ export class LnBolt11NwcPaymentHandler implements PaymentHandler {
         `NWC pay_invoice failed: ${response.error.code} (${response.error.message})`,
       );
     }
+  }
+
+  private assertPayable(req: PaymentHandlerRequest): void {
+    assertBolt11Amount(req.pay_req, {
+      amountSats: req.amount,
+      network: this.network,
+    });
   }
 }
