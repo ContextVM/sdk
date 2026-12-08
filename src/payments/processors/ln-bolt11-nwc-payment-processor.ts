@@ -17,6 +17,7 @@ import type {
 import { ApplesauceRelayPool } from '../../relay/applesauce-relay-pool.js';
 import { createLogger, type Logger } from '../../core/utils/logger.js';
 import { satsToMsats } from '../nip47/utils.js';
+import { assertBolt11Amount } from '../bolt11.js';
 import { LruCache } from '../../core/utils/lru-cache.js';
 import { sleepWithAbort } from '../../core/utils/utils.js';
 
@@ -268,6 +269,8 @@ export class LnBolt11NwcPaymentProcessor implements PaymentProcessor {
     if (!invoice) {
       throw new Error('NWC make_invoice returned no invoice');
     }
+    // Never advertise an invoice the wallet issued for another amount.
+    assertBolt11Amount(invoice, { amountSats: params.amount });
 
     const paymentHash = (response.result as NwcInvoiceResult | null)
       ?.payment_hash;
