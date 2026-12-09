@@ -10,12 +10,12 @@ import type { Transport } from '@contextvm/mcp-sdk/shared/transport';
 import {
   DEFAULT_BOOTSTRAP_RELAY_URLS,
   DEFAULT_TIMEOUT_MS,
-  DEFAULT_DEDUP_CACHE_SIZE,
   DEFAULT_LRU_SIZE,
   INITIALIZE_METHOD,
   CTXVM_MESSAGES_KIND,
 } from '../core/index.js';
 import { LruCache } from '../core/utils/lru-cache.js';
+import { EventDedupCache } from './event-dedup-cache.js';
 import {
   BaseNostrTransport,
   BaseNostrTransportOptions,
@@ -191,11 +191,16 @@ export class NostrClientTransport
   private readonly oversizedReceiver: OversizedTransferReceiver;
 
   /**
-   * Deduplicate inbound events to avoid redundant work.
-   *
-   * Used for gift-wrap envelopes (outer event ids). Kept as a bounded LRU.
+   * Tier 1: Fast-path pre-decrypt dedup for outer gift-wrap envelopes
+   * (kinds 1059 / 21059). Bounded by count because NIP-59 randomizes outer timestamps.
    */
-  private readonly seenEventIds = new LruCache<true>(DEFAULT_DEDUP_CACHE_SIZE);
+  private readonly seenOuterEventIds = new LruCache<true>(DEFAULT_LRU_SIZE);
+
+  /**
+   * Tier 2: Authoritative age-bounded dedup for verified inner and unencrypted events.
+   * Retention matches the 30-minute relay reconnect replay window.
+   */
+  private readonly seenEventIds = new EventDedupCache();
 
   /**
    * Creates a new NostrClientTransport instance.
@@ -276,6 +281,7 @@ export class NostrClientTransport
 
     this.eventPipeline = new ClientEventPipeline({
       signer: this.signer,
+      seenOuterEventIds: this.seenOuterEventIds,
       seenEventIds: this.seenEventIds,
       serverPubkey: this.serverPubkey,
       giftWrapMode: this.giftWrapMode,
@@ -383,6 +389,7 @@ export class NostrClientTransport
       }
       this.correlationStore.clear();
       this.metadataStore.clear();
+      this.seenOuterEventIds.clear();
       this.seenEventIds.clear();
       this.oversizedReceiver.clear();
       this.openStreamFactory.getReceiver().clear();

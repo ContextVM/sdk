@@ -14,11 +14,15 @@ import {
   GIFT_WRAP_KIND,
 } from '../../core/index.js';
 import { withTimeout } from '../../core/utils/utils.js';
+import { type EventDedupCache } from '../event-dedup-cache.js';
 
 /** Dependencies for the server-side event decryption and verification pipeline. */
 export interface ServerEventPipelineDeps {
   signer: NostrSigner;
-  seenEventIds: LruCache<true>;
+  /** Tier 1 count-bounded LRU for pre-decrypt outer gift-wrap envelope IDs. */
+  seenOuterEventIds: LruCache<true>;
+  /** Tier 2 age-bounded dedup cache for verified inner and unencrypted events. */
+  seenEventIds: EventDedupCache;
   encryptionMode: EncryptionMode;
   giftWrapMode: GiftWrapMode;
   logger: Logger;
@@ -56,14 +60,15 @@ export class ServerEventPipeline {
           return null;
         }
 
-        // Deduplicate gift-wrap envelopes before any expensive decryption.
-        if (this.deps.seenEventIds.has(event.id)) {
+        // Tier 1: deduplicate gift-wrap envelopes before expensive decryption
+        // (count-bounded because NIP-59 randomizes outer created_at).
+        if (this.deps.seenOuterEventIds.has(event.id)) {
           this.deps.logger.debug('Skipping duplicate gift-wrapped event', {
             eventId: event.id,
           });
           return null;
         }
-        this.deps.seenEventIds.set(event.id, true);
+        this.deps.seenOuterEventIds.set(event.id, true);
 
         return await this.handleEncryptedEvent(event);
       } else {
@@ -125,7 +130,7 @@ export class ServerEventPipeline {
         return null;
       }
 
-      // Deduplicate decrypted inner events before authorization and dispatch.
+      // Tier 2: age-bounded dedup keyed on the verified inner event's created_at.
       if (this.deps.seenEventIds.has(currentEvent.id)) {
         this.deps.logger.debug('Skipping duplicate decrypted inner event', {
           outerEventId: event.id,
@@ -133,7 +138,7 @@ export class ServerEventPipeline {
         });
         return null;
       }
-      this.deps.seenEventIds.set(currentEvent.id, true);
+      this.deps.seenEventIds.add(currentEvent.id, currentEvent.created_at);
 
       return { event: currentEvent, isEncrypted: true, wrapKind: event.kind };
     } catch (error) {
@@ -178,7 +183,7 @@ export class ServerEventPipeline {
       });
       return null;
     }
-    this.deps.seenEventIds.set(event.id, true);
+    this.deps.seenEventIds.add(event.id, event.created_at);
 
     return { event, isEncrypted: false };
   }

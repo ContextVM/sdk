@@ -14,9 +14,9 @@ import {
 } from './base-nostr-transport.js';
 import {
   CTXVM_MESSAGES_KIND,
+  DEFAULT_LRU_SIZE,
   DEFAULT_TIMEOUT_MS,
   NOSTR_TAGS,
-  DEFAULT_DEDUP_CACHE_SIZE,
 } from '../core/index.js';
 import { NostrEvent } from 'nostr-tools';
 import { LogLevel } from '../core/utils/logger.js';
@@ -28,6 +28,7 @@ import {
 } from './nostr-server/subscription-store.js';
 import { ClientSession, SessionStore } from './nostr-server/session-store.js';
 import { LruCache } from '../core/utils/lru-cache.js';
+import { EventDedupCache } from './event-dedup-cache.js';
 import { ApplesauceRelayPool } from '../relay/applesauce-relay-pool.js';
 import {
   AuthorizationPolicy,
@@ -216,11 +217,16 @@ export class NostrServerTransport
     [];
 
   /**
-   * Deduplicate inbound events to avoid redundant work.
-   *
-   * Used for gift-wrap envelopes (outer event ids) and decrypted inner events.
+   * Tier 1: Fast-path pre-decrypt dedup for outer gift-wrap envelopes
+   * (kinds 1059 / 21059). Bounded by count because NIP-59 randomizes outer timestamps.
    */
-  private readonly seenEventIds = new LruCache<true>(DEFAULT_DEDUP_CACHE_SIZE);
+  private readonly seenOuterEventIds = new LruCache<true>(DEFAULT_LRU_SIZE);
+
+  /**
+   * Tier 2: Authoritative age-bounded dedup for verified inner and unencrypted events.
+   * Retention matches the 30-minute relay reconnect replay window.
+   */
+  private readonly seenEventIds = new EventDedupCache();
 
   /** Receives inbound oversized-transfer frames from clients (client→server requests). */
   private readonly oversizedReceiver: OversizedTransferReceiver;
@@ -470,6 +476,7 @@ export class NostrServerTransport
 
     this.eventPipeline = new ServerEventPipeline({
       signer: this.signer,
+      seenOuterEventIds: this.seenOuterEventIds,
       seenEventIds: this.seenEventIds,
       encryptionMode: this.encryptionMode,
       giftWrapMode: this.giftWrapMode,
@@ -607,6 +614,7 @@ export class NostrServerTransport
       this.sessionStore.clear();
       this.correlationStore.clear();
       this.subscriptionStore.clear();
+      this.seenOuterEventIds.clear();
       this.seenEventIds.clear();
       this.oversizedReceiver.clear();
       this.openStreamFactory.getReceiver().clear();
