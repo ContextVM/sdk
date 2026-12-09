@@ -11,9 +11,12 @@ import { RESUBSCRIBE_SINCE_GUARD_SECONDS } from '../core/constants.js';
  * a min-heap.
  */
 export class EventDedupCache {
+  private static readonly DEFAULT_MAX_ENTRIES = 100_000;
+
   private readonly maxAgeSeconds: number;
+  private readonly maxEntries: number;
   private readonly seenIds = new Set<string>();
-  private readonly buckets = new Map<number, string[]>();
+  private readonly buckets = new Map<number, Set<string>>();
   private readonly bucketHeap: number[] = [];
   private newestVerifiedCreatedAt: number | undefined;
 
@@ -22,14 +25,25 @@ export class EventDedupCache {
    *
    * @param maxAgeSeconds - Maximum age in seconds behind the newest verified
    *   `created_at` to retain event IDs. Defaults to {@link RESUBSCRIBE_SINCE_GUARD_SECONDS}.
+   * @param maxEntries - Hard upper bound on retained event IDs as a DoS backstop.
+   *   Defaults to `100_000`.
    */
-  constructor(maxAgeSeconds: number = RESUBSCRIBE_SINCE_GUARD_SECONDS) {
+  constructor(
+    maxAgeSeconds: number = RESUBSCRIBE_SINCE_GUARD_SECONDS,
+    maxEntries: number = EventDedupCache.DEFAULT_MAX_ENTRIES,
+  ) {
     if (!Number.isFinite(maxAgeSeconds) || maxAgeSeconds < 0) {
       throw new RangeError(
         `maxAgeSeconds must be a non-negative finite number, received ${maxAgeSeconds}`,
       );
     }
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new RangeError(
+        `maxEntries must be a positive finite integer, received ${maxEntries}`,
+      );
+    }
     this.maxAgeSeconds = maxAgeSeconds;
+    this.maxEntries = maxEntries;
   }
 
   /**
@@ -67,19 +81,25 @@ export class EventDedupCache {
     }
 
     const cutoff = this.newestVerifiedCreatedAt - this.maxAgeSeconds;
+    this.pruneExpired(cutoff);
 
-    if (createdAt >= cutoff) {
-      this.seenIds.add(eventId);
-      let bucket = this.buckets.get(createdAt);
-      if (bucket === undefined) {
-        bucket = [];
-        this.buckets.set(createdAt, bucket);
-        this.pushBucketTimestamp(createdAt);
-      }
-      bucket.push(eventId);
+    if (createdAt < cutoff) {
+      return;
     }
 
-    this.pruneExpired(cutoff);
+    // Enforce the DoS backstop hard cap by evicting the oldest retained IDs.
+    while (this.seenIds.size >= this.maxEntries && this.bucketHeap.length > 0) {
+      this.evictOldest();
+    }
+
+    this.seenIds.add(eventId);
+    let bucket = this.buckets.get(createdAt);
+    if (bucket === undefined) {
+      bucket = new Set<string>();
+      this.buckets.set(createdAt, bucket);
+      this.pushBucketTimestamp(createdAt);
+    }
+    bucket.add(eventId);
   }
 
   /**
@@ -105,6 +125,27 @@ export class EventDedupCache {
    */
   public get newestCreatedAt(): number | undefined {
     return this.newestVerifiedCreatedAt;
+  }
+
+  private evictOldest(): void {
+    const minTimestamp = this.bucketHeap[0];
+    const bucket = this.buckets.get(minTimestamp);
+    if (bucket === undefined || bucket.size === 0) {
+      this.buckets.delete(minTimestamp);
+      this.popBucketTimestamp();
+      return;
+    }
+
+    const oldestId = bucket.values().next().value;
+    if (oldestId !== undefined) {
+      bucket.delete(oldestId);
+      this.seenIds.delete(oldestId);
+    }
+
+    if (bucket.size === 0) {
+      this.buckets.delete(minTimestamp);
+      this.popBucketTimestamp();
+    }
   }
 
   private pruneExpired(cutoff: number): void {
