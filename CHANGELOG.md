@@ -1,5 +1,35 @@
 # @contextvm/sdk
 
+## 0.14.5
+
+### Patch Changes
+
+- 5d12f14: Retain verified event ids by age instead of by count (#125).
+
+  Both transports now keep two dedup caches: a small count-bounded LRU for outer gift-wrap envelopes, and an age-bounded cache for verified inner and plaintext events that retains ids within `RESUBSCRIBE_SINCE_GUARD_SECONDS` (30 minutes) of the newest verified `created_at`. Previously a single 40,000-entry cache held about 20,000 encrypted requests, so a transport busier than that inside the replay window evicted ids the relay could still replay and completed tool calls ran again on reconnect.
+
+  Retention follows the newest verified event, never the local clock, so a quiet period cannot expire ids the relay will still replay, and no incoming event is dropped by age. The watermark is capped at the local clock, so a future-dated event cannot prune live ids. Unverified events never enter the cache or move the watermark. A hard cap of 100,000 ids remains as a DoS backstop.
+
+  `RESUBSCRIBE_SINCE_GUARD_SECONDS` now lives in `src/core/constants.ts` and is still re-exported from `ApplesauceRelayPool`. `DEFAULT_DEDUP_CACHE_SIZE` is deprecated and no longer used by the transports.
+
+  Replay suppression stays best-effort and bounded: a relay that was offline longer than the guard window can replay further back than the transports remember, and a flood of 100,000 valid events inside the window can still evict ids.
+
+- 1c99c59: Upgrade `applesauce-relay` to v7 and `nostr-tools` to 2.26. The relay pool now opens one `Relay.subscription()` per relay instead of a single `RelayGroup.req()`: applesauce 7 turned `req()` into a one-shot primitive with no reconnect or resubscribe policy, and the group subscription drops EOSE, deduplicates by default and errors when every relay fails. Event delivery stays un-deduplicated, EOSE still reaches `onEose`, and a relay whose subscription errors no longer tears down the others. Publish timeouts from applesauce 7 (`RelayEventTimeoutError`, bare `Timeout has occurred`) are classified as "no answer" and retried instead of being read as a terminal relay rejection. The bump also collapses the duplicate `nostr-tools` copies applesauce 6 pinned, and the package now declares `node >= 22`.
+- 61d4a55: Bind BOLT11 invoices to the offered amount before any wallet or issuer side effect.
+
+  `LnBolt11NwcPaymentHandler` and `LnBolt11LnbitsPaymentHandler` now decline, through `canHandle` and again in `handle`, invoices that are malformed, amountless, expired, or whose encoded amount differs from the offer's `amount` in sats. Previously only the advertised `amount` was checked against client limits while the wallet paid the invoice's encoded amount. An optional `network` option also refuses invoices for another network.
+
+  The NWC, LNbits, and zap processors refuse a provider-issued invoice that does not encode the quoted amount or has already expired, instead of advertising it. This matters most for zaps, where the invoice comes from a remote LNURL service.
+
+- 240344c: Bound inbound work before it is queued: relay event content over 1 MiB is dropped before decryption and parsing, at most 100 transport tasks may wait behind the five running ones, and a payment-required error carrying more than 100 payment options is rejected before its entries are inspected or the payment callback runs. Update Zod to 4.6.7 and refresh the dependency graph; `bun audit` now reports no advisories.
+- 07d4d36: Bound relay-reconnect replay (#105): a restored subscription re-requests only the newest 30 minutes of stored events instead of the whole session.
+
+  Replay suppression stays best-effort and bounded. A request whose `created_at` trails the newest event seen by more than the 30-minute guard may not be re-observed after a reconnect (slow sender clock or lagging relay), and same-event transparent retries (CEP-8) older than the guard may be missed.
+
+- 4d13196: Require `@contextvm/mcp-sdk` 1.30.1, which fixes a command injection in Windows process spawning, binds tool input validation to a configurable element budget, and stops one session from reading, listing, cancelling or overwriting another session's experimental tasks. `bun audit` reports no advisories for the dependency tree.
+- 1c99c59: `ApplesauceRelayPool` no longer retries inside a single publish attempt by default (`publishOptions.retries` defaults to `0` instead of `1`). With applesauce-relay 7 an in-attempt retry waits one second before giving up, while the pool already retries an unanswered attempt every 500ms, so the extra retry only delayed recovery by about a second per attempt during a relay outage. Callers that set `publishOptions.retries` explicitly are unaffected.
+- d4b2182: Reject unknown payment-interaction modes without changing the negotiated session mode.
+
 ## 0.14.4
 
 ### Patch Changes
