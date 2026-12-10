@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { bytesToHex } from 'nostr-tools/utils';
 import { sleep } from 'bun';
-import { Subject } from 'rxjs';
+import { merge, Subject } from 'rxjs';
 import {
   generateSecretKey,
   getPublicKey,
@@ -15,15 +15,15 @@ import {
   PING_FILTER,
   RESUBSCRIBE_SINCE_GUARD_SECONDS,
 } from './applesauce-relay-pool.js';
-import { Relay, RelayGroup } from 'applesauce-relay';
+import { Relay } from 'applesauce-relay';
 import { DEFAULT_TIMEOUT_MS } from '../core/constants.js';
 import {
   spawnMockRelayOnPort,
   spawnMockRelayWithEnv,
 } from '../__mocks__/test-relay-helpers.js';
 
-/** Type for accessing private members in tests */
-type TestableApplesauceRelayPool = Omit<ApplesauceRelayPool, 'relayGroup'> & {
+/** Type for accessing private members in tests (Omit drops the private members). */
+type TestableApplesauceRelayPool = Omit<ApplesauceRelayPool, never> & {
   createRelay: (url: string) => Relay;
   rebuild: (reason: string) => void;
   subscriptions: Map<
@@ -721,30 +721,27 @@ describe('ApplesauceRelayPool Integration', () => {
           onEvent: (event: NostrEvent) => void;
           onEose?: () => void;
         }) => () => void;
-        relayGroup: RelayGroup;
+        relays: Relay[];
       };
       testPool.createSubscription = function (state) {
-        // Mirror production shape: subscribe to the raw req() message stream so
-        // the test override exercises the same dispatch path as the pool. No
-        // dedup (see production createSubscription for rationale).
-        const sub = testPool.relayGroup
-          .req(state.filters, {
-            reconnect: false, // Disable applesauce recovery
-            resubscribe: false, // Disable applesauce recovery
-          })
-          .subscribe({
-            next: (message) => {
-              if (message.type === 'EOSE') {
-                state.onEose?.();
-                return;
-              }
+        // Mirror production shape: one raw req() per relay. applesauce 7's raw
+        // req() carries no reconnect/resubscribe policy, so recovery is off by
+        // design. No dedup (see production createSubscription for rationale).
+        const sub = merge(
+          ...testPool.relays.map((relay) => relay.req(state.filters)),
+        ).subscribe({
+          next: (message) => {
+            if (message.type === 'EOSE') {
+              state.onEose?.();
+              return;
+            }
 
-              if (message.type === 'EVENT') {
-                state.onEvent(message.event);
-              }
-            },
-            error: () => {},
-          });
+            if (message.type === 'EVENT') {
+              state.onEvent(message.event);
+            }
+          },
+          error: () => {},
+        });
 
         return () => sub.unsubscribe();
       };
@@ -1292,7 +1289,9 @@ describe('ApplesauceRelayPool reconnect resume', () => {
   let relayUrl: string;
 
   beforeAll(async () => {
-    const relay = await spawnMockRelayWithEnv({ DISABLE_MOCK_RESPONSES: 'true' });
+    const relay = await spawnMockRelayWithEnv({
+      DISABLE_MOCK_RESPONSES: 'true',
+    });
     stopRelay = relay.stop;
     relayUrl = relay.relayUrl;
   });
@@ -1408,7 +1407,9 @@ describe('ApplesauceRelayPool reconnect resume', () => {
       );
       const newEvent = await signTaggedEvent(signer, pubkey, tag, now, 'new');
 
-      const relay = await spawnMockRelayWithEnv({ DISABLE_MOCK_RESPONSES: 'true' });
+      const relay = await spawnMockRelayWithEnv({
+        DISABLE_MOCK_RESPONSES: 'true',
+      });
       try {
         // Fast reconnect backoff; liveness pings disabled so only applesauce's
         // automatic recovery can restore the subscription — no rebuild().
@@ -1522,10 +1523,7 @@ describe('ApplesauceRelayPool reconnect resume', () => {
         'slow',
       );
       await pool.publish(slowEvent);
-      await waitFor(
-        () => received.some((e) => e.id === slowEvent.id),
-        5_000,
-      );
+      await waitFor(() => received.some((e) => e.id === slowEvent.id), 5_000);
       expect(received.some((e) => e.id === slowEvent.id)).toBe(true);
 
       await pool.disconnect();

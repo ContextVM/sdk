@@ -1,6 +1,5 @@
 import {
   Relay,
-  RelayGroup,
   type PublishOptions,
   type RelayOptions,
 } from 'applesauce-relay';
@@ -17,6 +16,7 @@ import {
   NEVER,
   of,
   Subscription,
+  catchError,
   takeUntil,
   timer,
   timeout,
@@ -61,6 +61,22 @@ function buildResumeFilters(
             resumeWatermark - RESUBSCRIBE_SINCE_GUARD_SECONDS,
           ),
         },
+  );
+}
+
+/**
+ * Whether a rejected `relay.publish()` means "no answer" rather than an
+ * explicit relay verdict. applesauce-relay 7 rejects publish timeouts with its
+ * own `RelayEventTimeoutError` or a bare `Error('Timeout has occurred')`
+ * instead of the rxjs `TimeoutError` v6 threw; classifying those as rejections
+ * would turn a half-open socket into a terminal publish failure.
+ */
+function isPublishTimeout(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === 'TimeoutError' ||
+      error.name === 'RelayEventTimeoutError' ||
+      error.message === 'Timeout has occurred')
   );
 }
 
@@ -122,6 +138,10 @@ export interface ApplesauceRelayPoolOptions {
    *   (their acknowledgements are discarded), so one half-open relay cannot
    *   set the latency floor for the pool.
    * - `'all'`: wait for every relay to settle (pre-0.14 semantics).
+   *
+   * `retries` defaults to `0`: applesauce 7 retries inside `publish()` with a
+   * 1s linear backoff, and the pool already retries an unanswered attempt every
+   * 500ms, so an in-attempt retry only delays recovery during an outage.
    */
   publishOptions?: Pick<PublishOptions, 'timeout' | 'retries'> & {
     ackMode?: 'first-ack' | 'all';
@@ -135,7 +155,6 @@ export interface ApplesauceRelayPoolOptions {
  */
 export class ApplesauceRelayPool implements RelayHandler {
   private readonly relayUrls: string[];
-  private relayGroup: RelayGroup;
   private readonly subscriptions = new Map<string, SubscriptionState>();
   private relayGeneration = 0;
   /** Aborted by {@link disconnect}: the pool's infinite publish retry loop is
@@ -144,7 +163,7 @@ export class ApplesauceRelayPool implements RelayHandler {
 
   // Outbound publish policy
   private static readonly DEFAULT_PUBLISH_ATTEMPT_TIMEOUT_MS = 10_000;
-  private static readonly DEFAULT_PUBLISH_ATTEMPT_RETRIES = 1;
+  private static readonly DEFAULT_PUBLISH_ATTEMPT_RETRIES = 0;
   private static readonly PUBLISH_RETRY_INTERVAL_MS = 500;
   private static readonly PUBLISH_ERROR_LOG_INTERVAL_MS = 10_000;
   private static readonly DEFAULT_MAX_PUBLISHED_EVENT_BYTES = 128 * 1024;
@@ -261,7 +280,6 @@ export class ApplesauceRelayPool implements RelayHandler {
       ApplesauceRelayPool.DEFAULT_MAX_PUBLISHED_EVENT_BYTES;
 
     this.relays = relayUrls.map((url) => this.createRelay(url));
-    this.relayGroup = new RelayGroup(this.relays);
   }
 
   /**
@@ -495,10 +513,8 @@ export class ApplesauceRelayPool implements RelayHandler {
             // and must never be classified as a relay rejection; ditto any
             // error on a relay that is no longer connected. Everything else
             // counts as an explicit negative answer from a connected relay.
-            const timedOut =
-              error instanceof Error && error.name === 'TimeoutError';
             record(
-              timedOut || !relay.connected
+              isPublishTimeout(error) || !relay.connected
                 ? { kind: 'no-answer', url: relay.url }
                 : {
                     kind: 'rejected',
@@ -513,7 +529,7 @@ export class ApplesauceRelayPool implements RelayHandler {
   }
 
   /**
-   * Creates a subscription wrapper around the RelayGroup's subscription method.
+   * Creates a subscription wrapper around each relay's subscription method.
    * @param state - Subscription descriptor; its filters are re-evaluated on
    * every REQ send so restores pick up the advanced `since`.
    * @returns Object with unsubscribe method.
@@ -521,11 +537,13 @@ export class ApplesauceRelayPool implements RelayHandler {
   private createSubscription(state: SubscriptionState): () => void {
     logger.debug('Creating subscription', { filters: state.filters });
 
-    // NOTE: applesauce-relay 6.0.3 changed `RelayGroup.subscription()` to emit
-    // only deduplicated NostrEvents and no longer surfaces EOSE markers.
+    // NOTE: applesauce-relay 7 turned `req()` into a one-shot primitive without
+    // reconnect/resubscribe policy, so we use each relay's high-level
+    // `subscription()` (policy: reconnect + resubscribe forever) and merge them
+    // ourselves. Per-relay rather than `RelayGroup.subscription()` because the
+    // group drops EOSE, dedupes by default and errors out when every relay fails.
     //
-    // We deliberately subscribe to the raw `RelayGroup.req()` message stream
-    // and forward EVERY event without deduplication. Dedup is intentionally NOT
+    // We forward EVERY event without deduplication. Dedup is intentionally NOT
     // performed at the relay layer:
     //   - The transport layer already deduplicates gift-wrap envelopes,
     //     decrypted inner events and unencrypted events via its own
@@ -533,7 +551,7 @@ export class ApplesauceRelayPool implements RelayHandler {
     //   - Payment retries re-sign the request (floored at `minRetryDelayMs` in
     //     `client-payments` so a sub-second retry never reuses an event id),
     //     and rely on the server re-observing it. Relay-layer dedup by event id
-    //     (whether applesauce 6.0.3's `distinct()` or a local `Set`) silently
+    //     (whether applesauce's own dedup or a local `Set`) silently
     //     swallows that retry and deadlocks the flow.
     const trackResumeWatermark = (event: NostrEvent): void => {
       // Only timestamps at or below the local clock advance the watermark:
@@ -549,46 +567,59 @@ export class ApplesauceRelayPool implements RelayHandler {
       state.onEvent(event);
     };
 
-    // Deferred filter stream: applesauce-relay evaluates a filter function
-    // once at req() construction and connection retries reuse that result, so
-    // each REQ (re)send — initial, retry after a connection drop, resubscribe
-    // after CLOSED, rebuild — re-subscribes this input and picks up the
+    // Deferred filter stream: applesauce-relay re-subscribes the filter input
+    // on every attempt — initial send, retry after a connection drop,
+    // resubscribe after CLOSED, rebuild — so each REQ (re)send picks up the
     // current resume point.
     const filtersInput = merge(
-      defer(() =>
-        of(buildResumeFilters(state.filters, state.resumeWatermark)),
-      ),
+      defer(() => of(buildResumeFilters(state.filters, state.resumeWatermark))),
       NEVER,
     );
 
-    const sub = this.relayGroup
-      .req(filtersInput, { reconnect: Infinity, resubscribe: Infinity })
-      .subscribe({
-        next: (message) => {
-          if (message.type === 'EOSE') {
-            state.onEose?.();
-          } else if (message.type === 'EVENT') {
-            trackResumeWatermark(message.event);
-          }
-          // OPEN / CLOSED / ERROR are intentionally ignored; the old
-          // `subscription()` filtered them out as well.
-        },
-        complete: () => {
-          logger.debug('Subscription complete');
-        },
-        error: (error) => {
-          logger.error('Subscription error', {
-            error,
-            relayUrls: this.relayUrls,
-          });
-        },
-      });
+    const sub = merge(
+      ...this.relays.map((relay) =>
+        relay
+          .subscription(filtersInput, {
+            reconnect: Infinity,
+            resubscribe: Infinity,
+          })
+          .pipe(
+            // One relay failing (auth-required CLOSED, malformed CLOSED, ...)
+            // must not tear down the other relays' subscriptions; it stays down
+            // until the next rebuild, as it did when the group emitted ERROR.
+            catchError((error: unknown) => {
+              logger.error('Relay subscription error', {
+                relayUrl: relay.url,
+                error,
+              });
+              return NEVER;
+            }),
+          ),
+      ),
+    ).subscribe({
+      next: (message) => {
+        if (message === 'EOSE') {
+          state.onEose?.();
+        } else {
+          trackResumeWatermark(message);
+        }
+      },
+      complete: () => {
+        logger.debug('Subscription complete');
+      },
+      error: (error) => {
+        logger.error('Subscription error', {
+          error,
+          relayUrls: this.relayUrls,
+        });
+      },
+    });
 
     return () => sub.unsubscribe();
   }
 
   /**
-   * Subscribes to events from the relay group.
+   * Subscribes to events from the configured relays.
    * @param filters - Array of filters to subscribe to.
    * @param onEvent - Callback function for received events.
    * @param onEose - Optional callback function for end-of-stream events.
@@ -656,7 +687,6 @@ export class ApplesauceRelayPool implements RelayHandler {
       this.discardRelay(relay);
     }
     this.relays = [];
-    this.relayGroup = new RelayGroup([]);
 
     logger.debug('Disconnected from all relays');
   }
@@ -902,9 +932,8 @@ export class ApplesauceRelayPool implements RelayHandler {
       // Stop current subscriptions (preserve descriptors for replay)
       this.stopActiveSubscriptions();
 
-      // Create new relays and group
+      // Create new relays
       this.relays = this.relayUrls.map((url) => this.createRelay(url));
-      this.relayGroup = new RelayGroup(this.relays);
 
       // Replay all stored subscription descriptors
       // Note: New subscriptions added during rebuild will be replayed after this completes

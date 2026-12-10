@@ -444,3 +444,55 @@ describe('ApplesauceRelayPool publish acknowledgement modes', () => {
     await expect(pool.publish(makeEvent('7'))).resolves.toBeUndefined();
   }, 10_000);
 });
+
+describe('ApplesauceRelayPool publish timeout shapes (applesauce 7)', () => {
+  /** Error shapes applesauce-relay 7 rejects publish timeouts with. */
+  const timeoutErrors: Array<[string, () => Error]> = [
+    [
+      'RelayEventTimeoutError',
+      () => {
+        const error = new Error('Timeout has occurred');
+        error.name = 'RelayEventTimeoutError';
+        return error;
+      },
+    ],
+    ['bare suspendable-timeout error', () => new Error('Timeout has occurred')],
+  ];
+
+  for (const [label, makeError] of timeoutErrors) {
+    test(`a ${label} on a connected relay is retried, not a terminal rejection`, async () => {
+      const pool = new ApplesauceRelayPool(['ws://example.invalid']);
+
+      let publishAttemptCount = 0;
+      injectFakeRelays(pool, [
+        () => {
+          publishAttemptCount += 1;
+          if (publishAttemptCount === 1) {
+            return Promise.reject(makeError());
+          }
+          return Promise.resolve({ ok: true });
+        },
+      ]);
+
+      await expect(pool.publish(makeEvent('8'))).resolves.toBeUndefined();
+      expect(publishAttemptCount).toBe(2);
+    });
+  }
+});
+
+describe('ApplesauceRelayPool default publish options', () => {
+  test('an attempt does not retry inside applesauce (the pool owns the retry loop)', async () => {
+    const pool = new ApplesauceRelayPool(['ws://example.invalid']);
+
+    const received: Array<PublishCallOptions | undefined> = [];
+    injectFakeRelays(pool, [
+      async (_event, opts) => {
+        received.push(opts);
+        return { ok: true };
+      },
+    ]);
+
+    await expect(pool.publish(makeEvent('9'))).resolves.toBeUndefined();
+    expect(received).toEqual([{ timeout: 10_000, retries: 0 }]);
+  });
+});
