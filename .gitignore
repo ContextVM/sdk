@@ -38,3 +38,7 @@ applesauce
 typescript-sdk
 # contextvm-docs
 lemonade*
+# local reference clones (never committed)
+docs/contextvm-docs
+references/naps
+references/web
