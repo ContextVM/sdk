@@ -928,3 +928,38 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     expect(clientDedup.has(forgedFutureForClient.id)).toBe(false);
   });
 });
+
+describe('future-dated events cannot disable deduplication', () => {
+  test('server: a valid future-dated event keeps earlier IDs remembered and replays suppressed', async () => {
+    const serverSk = generateSecretKey();
+    const serverPubkey = getPublicKey(serverSk);
+    const clientSk = generateSecretKey();
+    const transport = new NostrServerTransport({
+      signer: new PrivateKeySigner(Buffer.from(serverSk).toString('hex')),
+      relayHandler: makeNoopRelayHandler(),
+      encryptionMode: EncryptionMode.DISABLED,
+    });
+
+    const received: unknown[] = [];
+    transport.onmessage = (msg) => received.push(msg);
+
+    const now = Math.floor(Date.now() / 1000);
+    const real = createSignedNotificationEvent(serverPubkey, clientSk, now);
+    const future = createSignedNotificationEvent(
+      serverPubkey,
+      clientSk,
+      now + 365 * 24 * 60 * 60,
+    );
+
+    await transport['processIncomingEvent'](asFreshRelayObject(real));
+    await transport['processIncomingEvent'](asFreshRelayObject(future));
+    expect(received).toHaveLength(2);
+
+    // The relay still replays inside the real 30-minute window: every copy of
+    // `real` must stay suppressed after the future-dated event.
+    for (let i = 0; i < 5; i++) {
+      await transport['processIncomingEvent'](asFreshRelayObject(real));
+    }
+    expect(received).toHaveLength(2);
+  });
+});

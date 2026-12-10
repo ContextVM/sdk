@@ -197,4 +197,19 @@ describe('EventDedupCache', () => {
     expect(cache.newestCreatedAt).toBe(100);
     expect(cache.has('evt-3')).toBe(true);
   });
+  test('a future-dated event does not advance the watermark or disable dedup', () => {
+    const cache = new EventDedupCache();
+    const now = Math.floor(Date.now() / 1000);
+
+    cache.add('legit', now);
+    cache.add('future', now + 365 * 24 * 60 * 60);
+
+    expect(cache.newestCreatedAt).toBe(now);
+    expect(cache.has('legit')).toBe(true);
+    expect(cache.has('future')).toBe(true);
+
+    cache.add('later', now + 1);
+    expect(cache.has('later')).toBe(true);
+    expect(cache.size).toBe(3);
+  });
 });

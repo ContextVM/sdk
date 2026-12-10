@@ -6,9 +6,14 @@ import { RESUBSCRIBE_SINCE_GUARD_SECONDS } from '../core/constants.js';
  *
  * Retention tracks a monotonic high-water mark (`newestVerifiedCreatedAt`)
  * rather than wall-clock time so quiet periods never expire IDs that a relay
- * will still replay on reconnect. Entries with `createdAt < newest - maxAgeSeconds`
- * are pruned amortized O(1) per event via timestamp-indexed buckets ordered by
- * a min-heap.
+ * will still replay on reconnect. The mark never rises above the local clock,
+ * so a future-dated event cannot prune live IDs or disable deduplication.
+ * Entries with `createdAt < newest - maxAgeSeconds` are pruned amortized O(1)
+ * per event via timestamp-indexed buckets ordered by a min-heap.
+ *
+ * shortcut: retention matches the newest event seen on the busiest relay; a
+ * relay that was offline for longer than the window replays further back, so
+ * raise maxAgeSeconds if that matters.
  */
 export class EventDedupCache {
   private static readonly DEFAULT_MAX_ENTRIES = 100_000;
@@ -58,7 +63,8 @@ export class EventDedupCache {
 
   /**
    * Records a verified event ID with its `created_at` timestamp (Unix seconds),
-   * advances the monotonic high-water mark, and prunes entries older than
+   * advances the monotonic high-water mark (clamped to the local clock, same
+   * rule as the relay pool's resume watermark), and prunes entries older than
    * `newestVerifiedCreatedAt - maxAgeSeconds`.
    *
    * Never rejects an event by age; an event older than the current retention
@@ -73,11 +79,15 @@ export class EventDedupCache {
       return;
     }
 
+    // A future-dated event must not move the mark: it would prune every live
+    // ID and stop storing new ones, which disables replay protection for
+    // everyone on this transport.
+    const candidate = Math.min(createdAt, Math.floor(Date.now() / 1000));
     if (
       this.newestVerifiedCreatedAt === undefined ||
-      createdAt > this.newestVerifiedCreatedAt
+      candidate > this.newestVerifiedCreatedAt
     ) {
-      this.newestVerifiedCreatedAt = createdAt;
+      this.newestVerifiedCreatedAt = candidate;
     }
 
     const cutoff = this.newestVerifiedCreatedAt - this.maxAgeSeconds;
