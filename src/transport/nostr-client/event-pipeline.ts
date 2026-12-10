@@ -10,11 +10,15 @@ import {
   GIFT_WRAP_KIND,
 } from '../../core/index.js';
 import { withTimeout } from '../../core/utils/utils.js';
+import { type EventDedupCache } from '../event-dedup-cache.js';
 
 /** Dependencies for the client-side event decryption and verification pipeline. */
 export interface ClientEventPipelineDeps {
   signer: NostrSigner;
-  seenEventIds: LruCache<true>;
+  /** Tier 1 count-bounded LRU for pre-decrypt outer gift-wrap envelope IDs. */
+  seenOuterEventIds: LruCache<true>;
+  /** Tier 2 age-bounded dedup cache for verified inner and unencrypted events. */
+  seenEventIds: EventDedupCache;
   serverPubkey: string;
   giftWrapMode: GiftWrapMode;
   logger: Logger;
@@ -57,14 +61,15 @@ export class ClientEventPipeline {
           return null;
         }
 
-        // Deduplicate gift-wrap envelopes before any expensive decryption.
-        if (this.deps.seenEventIds.has(event.id)) {
+        // Tier 1: deduplicate gift-wrap envelopes before expensive decryption
+        // (count-bounded because NIP-59 randomizes outer created_at).
+        if (this.deps.seenOuterEventIds.has(event.id)) {
           this.deps.logger.debug('Skipping duplicate gift-wrapped event', {
             eventId: event.id,
           });
           return null;
         }
-        this.deps.seenEventIds.set(event.id, true);
+        this.deps.seenOuterEventIds.set(event.id, true);
 
         return await this.handleEncryptedEvent(event);
       }
@@ -112,8 +117,9 @@ export class ClientEventPipeline {
         return null;
       }
 
-      // Deduplicate decrypted inner events before dispatch (defense-in-depth:
-      // the same inner request may arrive in distinct gift-wrap envelopes).
+      if (!this.isFromExpectedServer(nostrEvent)) return null;
+
+      // Tier 2: age-bounded dedup keyed on the verified inner event's created_at.
       if (this.deps.seenEventIds.has(nostrEvent.id)) {
         this.deps.logger.debug('Skipping duplicate decrypted inner event', {
           outerEventId: event.id,
@@ -121,9 +127,8 @@ export class ClientEventPipeline {
         });
         return null;
       }
-      this.deps.seenEventIds.set(nostrEvent.id, true);
+      this.deps.seenEventIds.add(nostrEvent.id, nostrEvent.created_at);
 
-      if (!this.isFromExpectedServer(nostrEvent)) return null;
       return { event: nostrEvent };
     } catch (decryptError) {
       this.deps.logger.error('Failed to decrypt gift-wrapped event', {
@@ -169,7 +174,7 @@ export class ClientEventPipeline {
       });
       return null;
     }
-    this.deps.seenEventIds.set(event.id, true);
+    this.deps.seenEventIds.add(event.id, event.created_at);
 
     return { event };
   }

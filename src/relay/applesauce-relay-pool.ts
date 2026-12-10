@@ -4,6 +4,7 @@ import {
   type RelayOptions,
 } from 'applesauce-relay';
 import type { NostrEvent, Filter } from 'nostr-tools';
+import { RESUBSCRIBE_SINCE_GUARD_SECONDS } from '../core/constants.js';
 import { RelayHandler } from '../core/interfaces.js';
 import { createLogger } from '../core/utils/logger.js';
 import { sleep } from '../core/utils/utils.js';
@@ -34,14 +35,7 @@ export const PING_FILTER: Filter = {
   limit: 0,
 };
 
-/**
- * How far back a restored subscription re-requests stored events, measured
- * from the newest `created_at` observed on it. Sits well above the payment
- * TTLs documented in CEP-8 (600s examples) so same-event retries of the
- * transparent lifecycle (CEP-8 idempotency) stay deliverable across
- * reconnects.
- */
-export const RESUBSCRIBE_SINCE_GUARD_SECONDS = 1800;
+export { RESUBSCRIBE_SINCE_GUARD_SECONDS };
 
 /**
  * Advances `since` on filters that already carry one so a restored

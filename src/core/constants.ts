@@ -129,10 +129,20 @@ export const NOSTR_TAGS = {
 export const DEFAULT_LRU_SIZE = 5000;
 
 /**
- * Capacity of the transports' `seenEventIds` dedup caches. Sized to cover the
- * 30-minute reconnect replay window (see `RESUBSCRIBE_SINCE_GUARD_SECONDS`):
- * each encrypted request consumes two entries (gift-wrap envelope + decrypted
- * inner event), so 40,000 entries hold ~20,000 encrypted requests.
+ * How far back a restored subscription re-requests stored events, measured
+ * from the newest `created_at` observed on it. Sits well above the payment
+ * TTLs documented in CEP-8 (600s examples) so same-event retries of the
+ * transparent lifecycle (CEP-8 idempotency) stay deliverable across
+ * reconnects. Also defines the default retention window for transport-level
+ * age-bounded event deduplication.
+ */
+export const RESUBSCRIBE_SINCE_GUARD_SECONDS = 1800;
+
+/**
+ * Legacy capacity for count-based transport dedup caches.
+ * @deprecated Transports now use age-bounded deduplication keyed by
+ * `RESUBSCRIBE_SINCE_GUARD_SECONDS` for verified events and `DEFAULT_LRU_SIZE`
+ * for outer gift-wrap envelopes.
  */
 export const DEFAULT_DEDUP_CACHE_SIZE = 40_000;
 
