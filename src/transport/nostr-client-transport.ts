@@ -54,6 +54,14 @@ import {
 } from './oversized-transfer/constants.js';
 import type { OpenStreamTransportPolicy } from './open-stream-policy.js';
 import type { PaymentInteractionMode } from '../payments/types.js';
+import type { ClientAuthorizationOptions } from './nostr-client/authorization-manager.js';
+import { ClientAuthorizationFlow } from './nostr-client/authorization-flow.js';
+import type { AuthorizationSupport } from '../core/authorization/constants.js';
+
+export type {
+  AuthorizationDescriptionContext,
+  ClientAuthorizationOptions,
+} from './nostr-client/authorization-manager.js';
 
 /**
  * Options for configuring the NostrClientTransport.
@@ -106,6 +114,12 @@ export interface NostrTransportOptions extends Omit<
     /** Receiver/session policy reserved for CEP-41 stream lifecycle limits. */
     policy?: OpenStreamTransportPolicy;
   };
+  /**
+   * CEP-75 transport key authorization. When set, the transport answers a
+   * server's `-32044 Authorization Required` by asking the user's identity
+   * signer to authorize this transport key, then retries the request once.
+   */
+  authorization?: ClientAuthorizationOptions;
 }
 
 /**
@@ -177,6 +191,7 @@ export class NostrClientTransport
   private readonly eventPipeline: ClientEventPipeline;
   private readonly inboundCoordinator: ClientInboundCoordinator;
   private readonly outboundSender: ClientOutboundSender;
+  private readonly authorizationFlow?: ClientAuthorizationFlow;
 
   // Oversized-transfer sender settings
   private readonly oversizedEnabled: boolean;
@@ -325,8 +340,27 @@ export class NostrClientTransport
         this.measurePublishedMcpMessageSize.bind(this),
       resolveSafeOversizedChunkSize:
         this.resolveSafeOversizedChunkSize.bind(this),
+      retainOriginalMessages: options.authorization !== undefined,
+      getAuthGeneration: () => this.authorizationFlow?.manager.generation ?? 0,
       logger: this.logger,
     });
+
+    if (options.authorization) {
+      this.authorizationFlow = new ClientAuthorizationFlow({
+        options: options.authorization,
+        serverPubkey: this.serverPubkey,
+        encryptionMode: this.encryptionMode,
+        correlationStore: this.correlationStore,
+        sendRequest: (message, sendOptions) =>
+          this.outboundSender.sendRequest(message, sendOptions),
+        deliverMessage: this.deliverMessage.bind(this),
+        getTransportPubkey: () => this.getPublicKey(),
+        getServerName: () => this.metadataStore.getServerInitializeName(),
+        getServerMaxLifetime: () =>
+          this.metadataStore.getServerAuthorizationMaxLifetime(),
+        logger: this.logger,
+      });
+    }
   }
 
   /**
@@ -419,6 +453,7 @@ export class NostrClientTransport
         return;
       }
 
+      await this.authorizationFlow?.prepareOutbound(message);
       await this.outboundSender.sendRequest(message);
     } catch (error) {
       this.onerror?.(error instanceof Error ? error : new Error(String(error)));
@@ -434,6 +469,35 @@ export class NostrClientTransport
             : undefined,
       });
     }
+  }
+
+  /**
+   * Asks the user's identity signer to authorize this transport key for the
+   * server now, instead of waiting for `-32044` (CEP-75).
+   * @returns true when the server accepted the authorization.
+   */
+  public async authorize(): Promise<boolean> {
+    if (!this.authorizationFlow) {
+      throw new Error('CEP-75 authorization is not configured');
+    }
+    this.authorizationFlow.manager.reset();
+    return this.authorizationFlow.manager.ensureAuthorized();
+  }
+
+  /** Whether the server has accepted an unexpired CEP-75 authorization. */
+  public hasAuthorization(): boolean {
+    return this.authorizationFlow?.manager.hasAuthorization() ?? false;
+  }
+
+  /** The server's CEP-75 `support_authorization` advertisement, if learned. */
+  public getServerAuthorizationSupport(): AuthorizationSupport | undefined {
+    return this.metadataStore.getServerAuthorizationSupport();
+  }
+
+  /** Delivers an inbound message to both consumer callbacks. */
+  private deliverMessage(message: JSONRPCMessage, ctx: MessageContext): void {
+    this.onmessage?.(message);
+    this.onmessageWithContext?.(message, ctx);
   }
 
   private getOriginalRequestContext(
@@ -718,14 +782,24 @@ export class NostrClientTransport
     eventId?: string,
   ): void {
     try {
+      // CEP-75: internal presentation requests and `-32044` retries.
+      if (
+        this.authorizationFlow?.interceptResponse(
+          this.correlationStore.getPendingRequest(correlatedEventId),
+          mcpMessage,
+          { eventId: eventId ?? correlatedEventId, correlatedEventId },
+        )
+      ) {
+        return;
+      }
+
       const resolved = this.correlationStore.resolveResponse(
         correlatedEventId,
         mcpMessage as JSONRPCResponse,
       );
 
       if (resolved) {
-        this.onmessage?.(mcpMessage);
-        this.onmessageWithContext?.(mcpMessage, {
+        this.deliverMessage(mcpMessage, {
           eventId: eventId ?? correlatedEventId,
           correlatedEventId,
         });

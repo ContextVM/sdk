@@ -51,6 +51,50 @@ export function injectClientPubkey(
 }
 
 /**
+ * Removes any client-supplied CEP-75 `authPubkey` from a message's
+ * `params._meta` and top-level `_meta`, so a client cannot plant an identity.
+ * Applies to every inbound request and notification, injected or not.
+ * Mutates the message in place.
+ */
+export function stripAuthPubkey(message: JSONRPCMessage): void {
+  const record = message as {
+    _meta?: Record<string, unknown>;
+    params?: { _meta?: Record<string, unknown> };
+  };
+  if (isPlainObject(record._meta)) {
+    delete record._meta.authPubkey;
+  }
+  if (isPlainObject(record.params) && isPlainObject(record.params._meta)) {
+    delete record.params._meta.authPubkey;
+  }
+}
+
+/**
+ * Injects the CEP-75 identity into `params._meta.authPubkey`, creating
+ * `params` and `_meta` when the message has none. Mutates in place.
+ */
+export function injectAuthPubkey(
+  message: JSONRPCMessage,
+  authPubkey: string,
+): void {
+  const record = message as {
+    params?: { _meta?: Record<string, unknown> } & Record<string, unknown>;
+  };
+  if (!isPlainObject(record.params)) {
+    record.params = {};
+  }
+  const params = record.params as { _meta?: Record<string, unknown> };
+  if (!isPlainObject(params._meta)) {
+    params._meta = {};
+  }
+  params._meta.authPubkey = authPubkey;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
  * Injects the inbound Nostr request event id into the `_meta` field of an MCP
  * request message.
  * This function performs in-place mutation for optimal performance.

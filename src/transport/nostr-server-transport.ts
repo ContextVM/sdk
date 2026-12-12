@@ -61,9 +61,25 @@ import { ServerEventPipeline } from './nostr-server/event-pipeline.js';
 import { ServerInboundCoordinator } from './nostr-server/inbound-coordinator.js';
 import type { InboundMiddlewareFn } from './middleware.js';
 import type { PaymentInteractionPolicy } from '../payments/types.js';
+import {
+  TransportAuthorizationGate,
+  type TransportAuthorizationOptions,
+} from './nostr-server/transport-authorization.js';
 
 export type { InboundMiddlewareFn } from './middleware.js';
 export type { ResourceSubscriptionMatcher } from './nostr-server/subscription-store.js';
+export type { TransportAuthorizationOptions } from './nostr-server/transport-authorization.js';
+
+/**
+ * Context delivered with each client message by
+ * `NostrServerTransport.onmessageWithContext`.
+ */
+export interface ServerMessageContext {
+  /** The transport key that signed the message (CEP-16 `clientPubkey`). */
+  clientPubkey: string;
+  /** The CEP-75 identity the transport key acts for, when authorized. */
+  authPubkey?: string;
+}
 /**
  * Options for configuring the NostrServerTransport.
  */
@@ -159,6 +175,13 @@ export interface NostrServerTransportOptions extends BaseNostrTransportOptions {
     /** Receiver/session policy reserved for CEP-41 stream lifecycle limits. */
     policy?: OpenStreamTransportPolicy;
   };
+  /**
+   * CEP-75 transport key authorization. When set, the server verifies
+   * `authorization` tags, binds transport keys to user identities, injects
+   * `params._meta.authPubkey`, and (in `required` mode) answers requests from
+   * unauthorized keys with `-32044`. Pubkey allowlists then list identities.
+   */
+  authorization?: TransportAuthorizationOptions;
 }
 
 export type ListToolsResultTransformer = (
@@ -190,7 +213,7 @@ export class NostrServerTransport
   public onmessage?: (message: JSONRPCMessage) => void;
   public onmessageWithContext?: (
     message: JSONRPCMessage,
-    ctx: { clientPubkey: string },
+    ctx: ServerMessageContext,
   ) => void;
   public onclose?: () => void;
   public onerror?: (error: Error) => void;
@@ -199,6 +222,7 @@ export class NostrServerTransport
   private readonly correlationStore: CorrelationStore;
   private readonly subscriptionStore: SubscriptionStore;
   private readonly authorizationPolicy: AuthorizationPolicy;
+  private readonly authorizationGate?: TransportAuthorizationGate;
   private readonly announcementManager: AnnouncementManager;
   private readonly injectClientPubkey: boolean;
   private readonly shouldInjectRequestEventId: boolean;
@@ -354,6 +378,18 @@ export class NostrServerTransport
       internalCommonTags.push([NOSTR_TAGS.SUPPORT_OPEN_STREAM]);
     }
 
+    if (options.authorization) {
+      this.authorizationGate = new TransportAuthorizationGate({
+        options: options.authorization,
+        getServerPubkey: () => this.getPublicKey(),
+        correlationStore: this.correlationStore,
+        isRecognizedPubkey: (pubkey) =>
+          this.authorizationPolicy.isRecognizedPubkey(pubkey),
+        logger: this.logger,
+      });
+      internalCommonTags.push(...this.authorizationGate.getDiscoveryTags());
+    }
+
     this.announcementManager.setInternalCommonTags(internalCommonTags);
 
     this.capabilityNegotiator = new ServerCapabilityNegotiator({
@@ -384,6 +420,8 @@ export class NostrServerTransport
       correlationStore: this.correlationStore,
       subscriptionStore: this.subscriptionStore,
       authorizationPolicy: this.authorizationPolicy,
+      authorizationGate: this.authorizationGate,
+      getAuthorizationRejectionTags: () => this.getAuthorizationRejectionTags(),
       openStreamFactory: this.openStreamFactory,
       inboundMiddlewares: this.inboundMiddlewares,
       injectClientPubkey: this.injectClientPubkey,
@@ -399,9 +437,16 @@ export class NostrServerTransport
       // context). Consumers that set both must forward exactly once — see
       // NostrMCPGateway / withClientPayments. Contextless announcements bypass
       // this path via `announcementManager.onDispatchMessage` (`onmessage` only).
-      forwardMessage: async (msg: JSONRPCMessage, clientPubkey: string) => {
+      forwardMessage: async (
+        msg: JSONRPCMessage,
+        clientPubkey: string,
+        authPubkey?: string,
+      ) => {
         this.onmessage?.(msg);
-        this.onmessageWithContext?.(msg, { clientPubkey });
+        this.onmessageWithContext?.(
+          msg,
+          authPubkey ? { clientPubkey, authPubkey } : { clientPubkey },
+        );
         return true;
       },
       logger: this.logger,
@@ -619,6 +664,7 @@ export class NostrServerTransport
       this.oversizedReceiver.clear();
       this.openStreamFactory.getReceiver().clear();
       this.openStreamFactory.clear();
+      this.authorizationGate?.clear();
       this.onclose?.();
     } catch (error) {
       this.onerror?.(error instanceof Error ? error : new Error(String(error)));
@@ -654,6 +700,34 @@ export class NostrServerTransport
     reason: string = 'Service offline',
   ): Promise<NostrEvent[]> {
     return await this.announcementManager.deleteAnnouncement(reason);
+  }
+
+  /**
+   * Ends a transport key's CEP-75 binding before it expires (for example on
+   * logout). The authorization event that created it cannot restore it.
+   * @param transportPubkey The transport key to unbind.
+   * @returns true when a binding was ended.
+   */
+  public endAuthorizationBinding(transportPubkey: string): boolean {
+    return this.authorizationGate?.endBinding(transportPubkey) ?? false;
+  }
+
+  /**
+   * Ends every CEP-75 binding acting for a user identity (for example when an
+   * operator removes the user).
+   * @param identityPubkey The user's identity pubkey.
+   * @returns The transport keys whose bindings were ended.
+   */
+  public endAuthorizationForIdentity(identityPubkey: string): string[] {
+    return this.authorizationGate?.endBindingsForIdentity(identityPubkey) ?? [];
+  }
+
+  /**
+   * Returns the CEP-75 identity a transport key currently acts for, if any.
+   * @param transportPubkey The transport key.
+   */
+  public getAuthorizedIdentity(transportPubkey: string): string | undefined {
+    return this.authorizationGate?.getBoundIdentity(transportPubkey);
   }
 
   /**
@@ -693,6 +767,17 @@ export class NostrServerTransport
       this.logger.info(`Session created for ${clientPubkey}`);
     }
     return session;
+  }
+
+  /**
+   * CEP-75 discovery baseline for `-32044` rejections: the server name plus
+   * the authorization discovery tags.
+   */
+  private getAuthorizationRejectionTags(): string[][] {
+    const nameTags = this.announcementManager
+      .getServerInfoTags()
+      .filter((tag) => tag[0] === NOSTR_TAGS.NAME);
+    return [...nameTags, ...(this.authorizationGate?.getDiscoveryTags() ?? [])];
   }
 
   private getRelayUrls(relayHandler: RelayHandler): string[] {
