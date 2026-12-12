@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+// Packs the SDK and checks that every export target, wildcards included, is in the tarball.
 import {
   existsSync,
   mkdtempSync,

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmdirSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -31,7 +31,8 @@ function verify(
 }
 
 afterEach(() => {
-  for (const root of fixtures.splice(0)) rmdirSync(root, { recursive: true });
+  for (const root of fixtures.splice(0))
+    rmSync(root, { recursive: true, force: true });
 });
 
 test('rejects an existing export in a similarly named directory outside the package', () => {
