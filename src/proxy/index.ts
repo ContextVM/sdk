@@ -69,12 +69,29 @@ export class NostrMCPProxy {
   public async start(): Promise<void> {
     // Set up message handlers
     this.setupEventHandlers();
-    // Start both transports
-    await Promise.all([
-      this.mcpHostTransport.start(),
-      this.nostrTransport.start(),
-    ]);
-
+    const mcp = this.mcpHostTransport;
+    const nostr= this.nostrTransport;
+    const [mcpResult, nostrResult]=await Promise.allSettled([mcp.start(), nostr.start()]);
+    if (mcpResult.status=="rejected" && nostrResult.status=="rejected"){
+    throw Object.assign(new Error('Both transports failed to start'), {
+      errors: [mcpResult.reason, nostrResult.reason],
+    });}
+    else if (nostrResult.status=="rejected" && mcpResult.status=="fulfilled"){
+      try{
+        await mcp.close();
+      } catch (err) {
+        logger.error('Error closing MCP host transport:', err);
+      }
+      throw nostrResult.reason;
+    }
+    else if (mcpResult.status=="rejected" && nostrResult.status=="fulfilled"){
+      try{
+        await nostr.close();
+      } catch (err) {
+        logger.error('Error closing Nostr transport:', err);
+      }
+      throw mcpResult.reason;
+    }
     logger.info('NostrMCPProxy started.');
   }
 
