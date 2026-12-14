@@ -17,7 +17,7 @@ import type {
 import { ApplesauceRelayPool } from '../../relay/applesauce-relay-pool.js';
 import { createLogger, type Logger } from '../../core/utils/logger.js';
 import { satsToMsats } from '../nip47/utils.js';
-import { assertBolt11Amount } from '../bolt11.js';
+import { assertBolt11Amount, decodeBolt11 } from '../bolt11.js';
 import { LruCache } from '../../core/utils/lru-cache.js';
 import { sleepWithAbort } from '../../core/utils/utils.js';
 
@@ -380,6 +380,20 @@ export class LnBolt11NwcPaymentProcessor implements PaymentProcessor {
     }
   }
 
+  /**
+   * Reads the payment hash from the invoice itself, for wallets that omit
+   * `payment_hash` from `make_invoice` or when the cache no longer holds it.
+   */
+  private paymentHashFromInvoice(invoice: string): string | undefined {
+    try {
+      const { paymentHash } = decodeBolt11(invoice);
+      this.invoiceHashCache.set(invoice, paymentHash);
+      return paymentHash;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async verifyPaymentWithNotifications(
     params: PaymentProcessorVerifyParams,
   ): Promise<{ _meta?: Record<string, unknown> }> {
@@ -389,7 +403,9 @@ export class LnBolt11NwcPaymentProcessor implements PaymentProcessor {
       throw new Error('verifyPayment aborted');
     }
 
-    const paymentHash = this.invoiceHashCache.get(params.pay_req);
+    const paymentHash =
+      this.invoiceHashCache.get(params.pay_req) ??
+      this.paymentHashFromInvoice(params.pay_req);
     if (!paymentHash) {
       throw new Error('NWC notification verification requires payment_hash');
     }

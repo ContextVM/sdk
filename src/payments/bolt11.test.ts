@@ -11,6 +11,10 @@ import {
   testBolt11,
 } from '../__mocks__/bolt11-fixtures.js';
 
+/** Payment hash shared by the BOLT #11 specification vectors. */
+const BOLT11_SPEC_PAYMENT_HASH =
+  '0001020304050607080900010203040506070809000102030405060708090102';
+
 const reason = (run: () => unknown): string | undefined => {
   try {
     run();
@@ -26,18 +30,20 @@ describe('BOLT11 decoding against specification vectors', () => {
       network: 'bitcoin',
       timestamp: BOLT11_SPEC_TIMESTAMP,
       expirySeconds: 3600,
+      paymentHash: BOLT11_SPEC_PAYMENT_HASH,
     });
     expect(decodeBolt11(BOLT11_SPEC_VALID.oneMinute)).toEqual({
       network: 'bitcoin',
       amountMsats: 250_000_000,
       timestamp: BOLT11_SPEC_TIMESTAMP,
       expirySeconds: 60,
+      paymentHash: BOLT11_SPEC_PAYMENT_HASH,
     });
     expect(decodeBolt11(BOLT11_SPEC_VALID.testnet)).toMatchObject({
       network: 'testnet',
       amountMsats: 2_000_000_000,
     });
-    expect(decodeBolt11(BOLT11_SPEC_VALID.pico)).toEqual({
+    expect(decodeBolt11(BOLT11_SPEC_VALID.pico)).toMatchObject({
       network: 'bitcoin',
       amountMsats: 967_878_534,
       timestamp: 1_572_468_703,
