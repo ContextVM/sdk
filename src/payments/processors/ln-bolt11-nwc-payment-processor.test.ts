@@ -254,6 +254,44 @@ describe('LnBolt11NwcPaymentProcessor', () => {
     });
   });
 
+  test('notification mode reads payment_hash from the invoice when make_invoice omits it', async () => {
+    const client = mockClient;
+    const processor = createProcessor({
+      enableNotificationVerification: true,
+    });
+    const invoice = testBolt11({ sats: 1, expirySeconds: 600, hashSeed: 5 });
+
+    client.responses.push({
+      result_type: 'make_invoice',
+      error: null,
+      result: { invoice },
+    });
+
+    const pr = await processor.createPaymentRequired({
+      amount: 1,
+      requestEventId: 'req_make_no_hash',
+      clientPubkey: 'c'.repeat(64),
+      description: 'x',
+    });
+
+    const verifyPromise = processor.verifyPayment(
+      makeVerifyParams({
+        payReq: pr.pay_req,
+        requestEventId: 'req_verify_no_hash',
+      }),
+    );
+
+    await new Promise<void>((r) => setTimeout(r, 0));
+    client.onNotification?.({
+      notification_type: 'payment_received',
+      notification: { payment_hash: '05'.repeat(32) },
+    });
+
+    await expect(verifyPromise).resolves.toEqual({
+      _meta: { payment_hash: '05'.repeat(32) },
+    });
+  });
+
   test('concurrent verifies subscribe for notifications exactly once', async () => {
     const client = mockClient;
     const processor = createProcessor({

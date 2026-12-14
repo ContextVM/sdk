@@ -1,4 +1,4 @@
-import { bech32 } from '@scure/base';
+import { bech32, hex } from '@scure/base';
 
 /** Networks distinguishable from a BOLT11 human-readable prefix. */
 export type Bolt11Network = 'bitcoin' | 'testnet' | 'signet' | 'regtest';
@@ -12,6 +12,8 @@ export interface Bolt11Summary {
   timestamp: number;
   /** Lifetime after `timestamp`, in seconds (BOLT11 default: 3600). */
   expirySeconds: number;
+  /** Payment hash from the `p` field, as lowercase hex. */
+  paymentHash: string;
 }
 
 /** Why an invoice cannot settle exactly the approved amount. */
@@ -67,7 +69,7 @@ export function decodeBolt11(invoice: string): Bolt11Summary {
   const end = words.length - SIGNATURE_WORDS;
   if (end < TIMESTAMP_WORDS) throw new Bolt11ValidationError('invalid');
   let expirySeconds = 3600;
-  let hasPaymentHash = false;
+  let paymentHash: string | undefined;
   for (let i = TIMESTAMP_WORDS; i < end;) {
     const [tag, high, low] = words.slice(i, i + 3);
     if (high === undefined || low === undefined)
@@ -75,19 +77,22 @@ export function decodeBolt11(invoice: string): Bolt11Summary {
     const length = high * 32 + low;
     if (i + 3 + length > end) throw new Bolt11ValidationError('invalid');
     const data = words.slice(i + 3, i + 3 + length);
-    if (tag === PAYMENT_HASH_TAG && length === 52) hasPaymentHash = true;
+    // Readers skip `p` fields of the wrong length; the first valid one counts.
+    if (tag === PAYMENT_HASH_TAG && length === 52 && paymentHash === undefined)
+      paymentHash = hex.encode(bech32.fromWords(data));
     if (tag === EXPIRY_TAG) {
       if (length > 10) throw new Bolt11ValidationError('invalid');
       expirySeconds = toInt(data);
     }
     i += 3 + length;
   }
-  if (!hasPaymentHash) throw new Bolt11ValidationError('invalid');
+  if (paymentHash === undefined) throw new Bolt11ValidationError('invalid');
   return {
     network,
     ...(amountMsats !== undefined && { amountMsats }),
     timestamp: toInt(words.slice(0, TIMESTAMP_WORDS)),
     expirySeconds,
+    paymentHash,
   };
 }
 
