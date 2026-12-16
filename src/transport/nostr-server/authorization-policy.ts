@@ -188,6 +188,22 @@ export class AuthorizationPolicy {
   }
 
   /**
+   * Whether server state recognizes a pubkey as an identity it serves
+   * (CEP-75 direct identity). False when no pubkey allowlist is configured.
+   * @param pubkey The pubkey to check
+   */
+  async isRecognizedPubkey(pubkey: string): Promise<boolean> {
+    const hasStaticAllowlist = Boolean(this.allowedPublicKeys?.size);
+    if (!hasStaticAllowlist && !this.isPubkeyAllowed) {
+      return false;
+    }
+    if (hasStaticAllowlist && !this.allowedPublicKeys?.has(pubkey)) {
+      return false;
+    }
+    return !this.isPubkeyAllowed || (await this.isPubkeyAllowed(pubkey));
+  }
+
+  /**
    * Checks if a client public key is in the allowed whitelist.
    * @param clientPubkey The client's public key
    * @returns true if the client is whitelisted, false otherwise

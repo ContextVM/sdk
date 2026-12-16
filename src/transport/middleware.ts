@@ -15,6 +15,8 @@ export type InboundMiddlewareFn = (
   message: JSONRPCMessage,
   ctx: {
     clientPubkey: string;
+    /** CEP-75 identity the transport key acts for, when authorized. */
+    authPubkey?: string;
     clientPmis?: readonly string[];
     paymentInteraction?: PaymentInteractionMode;
   },

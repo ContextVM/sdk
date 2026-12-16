@@ -16,9 +16,14 @@ import { type ServerOpenStreamFactory } from './open-stream-factory.js';
 import { type InboundNotificationDispatcher } from './inbound-notification-dispatcher.js';
 import { type InboundMiddlewareFn } from '../middleware.js';
 import {
+  injectAuthPubkey,
   injectClientPubkey,
   injectRequestEventId,
+  stripAuthPubkey,
 } from '../../core/utils/utils.js';
+import { createAuthorizationRequiredError } from '../../core/authorization/authorization-event.js';
+import type { AuthorizationRequiredReason } from '../../core/authorization/constants.js';
+import { type TransportAuthorizationGate } from './transport-authorization.js';
 import {
   learnPeerCapabilities,
   mirrorRequestWrapKind,
@@ -41,6 +46,10 @@ export interface ServerInboundCoordinatorDeps {
   correlationStore: CorrelationStore;
   subscriptionStore: SubscriptionStore;
   authorizationPolicy: AuthorizationPolicy;
+  /** CEP-75 gate; absent when transport key authorization is not configured. */
+  authorizationGate?: TransportAuthorizationGate;
+  /** Discovery baseline carried on every `-32044` rejection (CEP-75). */
+  getAuthorizationRejectionTags?: () => string[][];
   openStreamFactory: ServerOpenStreamFactory;
   inboundMiddlewares: InboundMiddlewareFn[];
   injectClientPubkey: boolean;
@@ -66,6 +75,7 @@ export interface ServerInboundCoordinatorDeps {
   forwardMessage: (
     msg: JSONRPCMessage,
     clientPubkey: string,
+    authPubkey?: string,
   ) => Promise<boolean>;
   logger: Logger;
   onerror?: (error: Error) => void;
@@ -105,10 +115,53 @@ export class ServerInboundCoordinator {
     try {
       const inboundMessage: JSONRPCMessage = mcpMessage;
 
+      // CEP-75: never trust a client-supplied identity, whether or not this
+      // transport implements authorization.
+      stripAuthPubkey(inboundMessage);
+
+      // CEP-75: verify any authorization tag and resolve the effective
+      // identity before key-based access checks run.
+      let authPubkey: string | undefined;
+      const gate = this.deps.authorizationGate;
+      if (gate) {
+        const decision = await gate.evaluate(event, inboundMessage);
+        if (decision.kind === 'drop') {
+          this.deps.logger.debug(
+            'Dropped notification from unauthorized transport key',
+            { pubkey: event.pubkey, eventId: event.id },
+          );
+          return;
+        }
+        if (decision.kind === 'reject') {
+          this.rejectAuthorizationRequired(
+            event,
+            inboundMessage,
+            decision.reason,
+            isEncrypted,
+            wrapKind,
+          );
+          return;
+        }
+        authPubkey = decision.authPubkey;
+      }
+
       const authDecision = await this.deps.authorizationPolicy.authorize(
-        event.pubkey,
+        authPubkey ?? event.pubkey,
         mcpMessage,
       );
+
+      if (!authDecision.allowed && gate && !authPubkey) {
+        // An unbound key that fails the identity check can still authorize.
+        this.deps.subscriptionStore.removeForClient(event.pubkey);
+        this.rejectAuthorizationRequired(
+          event,
+          inboundMessage,
+          'missing',
+          isEncrypted,
+          wrapKind,
+        );
+        return;
+      }
 
       if (!authDecision.allowed) {
         // A denied pubkey is a revocation: drop its subscriptions now instead
@@ -334,6 +387,7 @@ export class ServerInboundCoordinator {
 
       const ctx = {
         clientPubkey: event.pubkey,
+        authPubkey,
         clientPmis: clientPmis.length > 0 ? clientPmis : undefined,
         paymentInteraction:
           session.effectivePaymentInteraction ?? 'transparent',
@@ -346,7 +400,11 @@ export class ServerInboundCoordinator {
       ): Promise<boolean> => {
         const mw = middlewares[index];
         if (!mw) {
-          const forwarded = await this.deps.forwardMessage(msg, event.pubkey);
+          const forwarded = await this.deps.forwardMessage(
+            msg,
+            event.pubkey,
+            authPubkey,
+          );
           if (forwarded) {
             this.trackSubscription(msg, event.pubkey);
           }
@@ -366,6 +424,7 @@ export class ServerInboundCoordinator {
           inboundMessage,
           event.pubkey,
           wrapKind,
+          authPubkey,
         );
 
         if (this.deps.shouldInjectRequestEventId) {
@@ -375,15 +434,23 @@ export class ServerInboundCoordinator {
         if (this.deps.injectClientPubkey) {
           injectClientPubkey(inboundMessage, event.pubkey);
         }
+
+        if (authPubkey) {
+          injectAuthPubkey(inboundMessage, authPubkey);
+        }
       } else if (isJSONRPCNotification(inboundMessage)) {
         this.handleIncomingNotification(event.pubkey, inboundMessage);
 
         const intercepted = this.inboundNotificationDispatcher?.tryIntercept(
           inboundMessage,
-          { event, session, shouldSendAccept, wrapKind },
+          { event, session, shouldSendAccept, wrapKind, authPubkey },
           (msg) => dispatch(0, msg),
         );
         if (intercepted) return;
+
+        if (authPubkey) {
+          injectAuthPubkey(inboundMessage, authPubkey);
+        }
       }
 
       void dispatch(0, inboundMessage)
@@ -419,6 +486,62 @@ export class ServerInboundCoordinator {
   }
 
   /**
+   * Answers a request with CEP-75 `-32044 Authorization Required`. The reply
+   * carries the server's discovery baseline, since it is often the first
+   * direct message of a session. Notifications get no reply.
+   */
+  private rejectAuthorizationRequired(
+    event: NostrEvent,
+    message: JSONRPCMessage,
+    reason: AuthorizationRequiredReason,
+    isEncrypted: boolean,
+    wrapKind?: number,
+  ): void {
+    if (!isJSONRPCRequest(message)) {
+      return;
+    }
+    const gate = this.deps.authorizationGate;
+    // Replies cost an encrypt and a publish per unauthenticated event; past
+    // the budget the request is still rejected, just without a reply.
+    if (gate && !gate.allowRejectionReply(event.pubkey)) {
+      this.deps.logger.debug('Authorization reply budget exhausted', {
+        pubkey: event.pubkey,
+        eventId: event.id,
+      });
+      return;
+    }
+    const errorResponse = createAuthorizationRequiredError(
+      message.id,
+      reason,
+      gate?.maxLifetime,
+    );
+    const tags = [
+      ...this.deps.createResponseTags(event.pubkey, event.id),
+      ...(this.deps.getAuthorizationRejectionTags?.() ?? []),
+    ];
+    this.deps
+      .sendMcpMessage(
+        errorResponse,
+        event.pubkey,
+        CTXVM_MESSAGES_KIND,
+        tags,
+        isEncrypted,
+        undefined,
+        mirrorRequestWrapKind(isEncrypted, this.deps.giftWrapMode, wrapKind),
+      )
+      .catch((err) => {
+        this.deps.logger.error('Failed to send authorization required error', {
+          error: err instanceof Error ? err.message : String(err),
+          pubkey: event.pubkey,
+          eventId: event.id,
+        });
+        this.deps.onerror?.(
+          err instanceof Error ? err : new Error(String(err)),
+        );
+      });
+  }
+
+  /**
    * Handles incoming requests with correlation tracking.
    */
   public handleIncomingRequest(
@@ -427,6 +550,7 @@ export class ServerInboundCoordinator {
     request: JSONRPCRequest,
     clientPubkey: string,
     wrapKind?: number,
+    authPubkey?: string,
   ): void {
     const originalRequestId = request.id;
     request.id = eventId;
@@ -439,6 +563,7 @@ export class ServerInboundCoordinator {
       progressToken ? String(progressToken) : undefined,
       wrapKind,
       this.deps.shouldInjectRequestEventId ? event : undefined,
+      authPubkey,
     );
 
     // Create the CEP-41 open-stream writer and bind it to the request's

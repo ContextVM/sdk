@@ -7,6 +7,7 @@ import { NOSTR_TAGS } from '../../core/constants.js';
 import { getNostrEventTag } from '../../core/utils/serializers.js';
 import { queryTags } from '../../core/utils/utils.js';
 import type { PaymentInteractionMode } from '../../payments/types.js';
+import type { AuthorizationSupport } from '../../core/authorization/constants.js';
 
 export type ListEnvelopeType = 'tools' | 'resources' | 'templates' | 'prompts';
 
@@ -137,6 +138,29 @@ export class ServerMetadataStore {
       this.serverInitializeEvent?.tags ?? [],
       NOSTR_TAGS.NAME,
     );
+  }
+
+  /**
+   * CEP-75 `support_authorization` value learned from the server, if any.
+   */
+  public getServerAuthorizationSupport(): AuthorizationSupport | undefined {
+    const value = getNostrEventTag(
+      this.serverInitializeEvent?.tags ?? [],
+      NOSTR_TAGS.SUPPORT_AUTHORIZATION,
+    );
+    return value === 'required' || value === 'optional' ? value : undefined;
+  }
+
+  /**
+   * CEP-75 `authorization_max_lifetime` in seconds learned from the server, if any.
+   */
+  public getServerAuthorizationMaxLifetime(): number | undefined {
+    const value = getNostrEventTag(
+      this.serverInitializeEvent?.tags ?? [],
+      NOSTR_TAGS.AUTHORIZATION_MAX_LIFETIME,
+    );
+    const seconds = value === undefined ? NaN : Number(value);
+    return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
   }
 
   public getServerInitializeAbout(): string | undefined {

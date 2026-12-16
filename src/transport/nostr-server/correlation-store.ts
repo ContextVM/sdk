@@ -28,6 +28,12 @@ export interface EventRoute {
    * Used to mirror wrap kind for server responses in GiftWrapMode.OPTIONAL.
    */
   wrapKind?: number;
+
+  /**
+   * CEP-75 identity the request was accepted under. Notifications that belong
+   * to this request keep running under it even after the binding expires.
+   */
+  authPubkey?: string;
 }
 
 /**
@@ -209,6 +215,9 @@ export class CorrelationStore {
    * @param clientPubkey The client's public key
    * @param originalRequestId The original JSON-RPC request ID
    * @param progressToken Optional progress token for this request
+   * @param wrapKind Optional gift wrap kind the request arrived in
+   * @param requestEvent Optional inbound request event to retain
+   * @param authPubkey Optional CEP-75 identity the request was accepted under
    */
   registerEventRoute(
     eventId: string,
@@ -217,6 +226,7 @@ export class CorrelationStore {
     progressToken?: string,
     wrapKind?: number,
     requestEvent?: NostrEvent,
+    authPubkey?: string,
   ): void {
     const route: EventRoute = {
       clientPubkey,
@@ -224,6 +234,7 @@ export class CorrelationStore {
       progressToken,
       wrapKind,
       requestEvent,
+      authPubkey,
     };
 
     this.eventRoutes.set(eventId, route);
