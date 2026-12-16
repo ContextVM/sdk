@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Client } from '@contextvm/mcp-sdk/client';
 import { McpServer } from '@contextvm/mcp-sdk/server/mcp';
-import { McpError } from '@contextvm/mcp-sdk/types.js';
+import { McpError, type JSONRPCMessage } from '@contextvm/mcp-sdk/types.js';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
 import {
   finalizeEvent,
@@ -18,10 +18,12 @@ import { PrivateKeySigner } from '../signer/private-key-signer.js';
 import {
   NostrClientTransport,
   type ClientAuthorizationOptions,
+  type NostrTransportOptions,
 } from './nostr-client-transport.js';
 import {
   NostrServerTransport,
   type NostrServerTransportOptions,
+  type ServerMessageContext,
 } from './nostr-server-transport.js';
 
 type SeenMeta = { clientPubkey?: string; authPubkey?: string };
@@ -63,6 +65,7 @@ async function setup(params: {
   };
   withPayments?: boolean;
   identityKey?: string;
+  client?: Partial<NostrTransportOptions>;
 }) {
   const relayHub = new MockRelayHub();
   relayHubs.push(relayHub);
@@ -123,6 +126,7 @@ async function setup(params: {
     authorization: params.authorization
       ? { ...params.authorization, signer: identitySigner }
       : undefined,
+    ...params.client,
   });
   const client = new Client({ name: 'Auth Client', version: '1.0.0' });
   closers.unshift(() => client.close());
@@ -297,6 +301,193 @@ describe.serial('CEP-75 transport key authorization', () => {
       { clientPubkey: ctx.transportPubkey, authPubkey: undefined },
     ]);
   }, 15000);
+
+  describe('client-supplied authPubkey', () => {
+    // Well-formed, so a format check alone would not catch it.
+    const FORGED = 'f'.repeat(64);
+
+    type Delivered = { message: JSONRPCMessage; ctx: ServerMessageContext };
+
+    /** Records what the server transport hands to the application. */
+    function captureDelivered(serverTransport: NostrServerTransport) {
+      const delivered: Delivered[] = [];
+      serverTransport.onmessageWithContext = (message, ctx) => {
+        delivered.push({ message: JSON.parse(JSON.stringify(message)), ctx });
+      };
+      return delivered;
+    }
+
+    async function waitForDelivery(
+      delivered: Delivered[],
+      method: string,
+    ): Promise<Delivered> {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const found = delivered.find(
+          (d) => 'method' in d.message && d.message.method === method,
+        );
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`${method} was not delivered to the application`);
+    }
+
+    /** Plants a forged identity in `params._meta`, and optionally top-level `_meta`. */
+    function forged<T extends object>(
+      message: T,
+      options: { topLevel?: boolean } = {},
+    ): JSONRPCMessage {
+      const record = message as {
+        params?: { _meta?: Record<string, unknown> };
+      };
+      return {
+        ...message,
+        params: {
+          ...record.params,
+          _meta: { ...record.params?._meta, authPubkey: FORGED },
+        },
+        ...(options.topLevel ? { _meta: { authPubkey: FORGED } } : {}),
+      } as unknown as JSONRPCMessage;
+    }
+
+    function paramsMeta(message: JSONRPCMessage) {
+      return (message as { params?: { _meta?: Record<string, unknown> } })
+        .params?._meta;
+    }
+
+    test('is stripped from requests and notifications of an unbound key', async () => {
+      const ctx = await setup({
+        server: { authorization: { mode: 'optional' } },
+      });
+      await ctx.client.connect(ctx.clientTransport);
+      const delivered = captureDelivered(ctx.serverTransport);
+
+      await ctx.clientTransport.send(
+        forged({
+          jsonrpc: '2.0',
+          id: 'raw-request',
+          method: 'ping',
+          params: { _meta: { keep: 'yes' } },
+        }),
+      );
+      await ctx.clientTransport.send(
+        forged({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' }),
+      );
+
+      const request = await waitForDelivery(delivered, 'ping');
+      const notification = await waitForDelivery(
+        delivered,
+        'notifications/roots/list_changed',
+      );
+
+      expect(paramsMeta(request.message)).toEqual({
+        keep: 'yes',
+        clientPubkey: ctx.transportPubkey,
+      });
+      expect(paramsMeta(notification.message)).toEqual({});
+      for (const d of [request, notification]) {
+        expect(d.ctx.authPubkey).toBeUndefined();
+        expect(JSON.stringify(d.message)).not.toContain(FORGED);
+      }
+    }, 15000);
+
+    test('is replaced by the bound identity on requests and notifications', async () => {
+      const ctx = await setup({
+        server: { authorization: { mode: 'required' } },
+        authorization: { proactive: true },
+      });
+      await ctx.client.connect(ctx.clientTransport);
+      expect(ctx.identitySigner.signCalls).toBe(1);
+      const delivered = captureDelivered(ctx.serverTransport);
+
+      await ctx.clientTransport.send(
+        forged({ jsonrpc: '2.0', id: 'raw-request', method: 'ping' }),
+      );
+      await ctx.clientTransport.send(
+        forged({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' }),
+      );
+
+      const request = await waitForDelivery(delivered, 'ping');
+      const notification = await waitForDelivery(
+        delivered,
+        'notifications/roots/list_changed',
+      );
+
+      for (const d of [request, notification]) {
+        expect(paramsMeta(d.message)?.authPubkey).toBe(ctx.identityPubkey);
+        expect(d.ctx.authPubkey).toBe(ctx.identityPubkey);
+        expect(JSON.stringify(d.message)).not.toContain(FORGED);
+      }
+    }, 15000);
+
+    test('never delivers a message with a top-level _meta', async () => {
+      const ctx = await setup({
+        server: { authorization: { mode: 'optional' } },
+      });
+      await ctx.client.connect(ctx.clientTransport);
+      const delivered = captureDelivered(ctx.serverTransport);
+
+      // The MCP message schema is strict, so the server drops these at
+      // validation (inbound events and CEP-22 reassembly alike), before
+      // stripping; stripping the top level is defense in depth.
+      await ctx.clientTransport.send(
+        forged(
+          { jsonrpc: '2.0', id: 'raw-request', method: 'ping' },
+          { topLevel: true },
+        ),
+      );
+      await ctx.clientTransport.send(
+        forged(
+          { jsonrpc: '2.0', method: 'notifications/roots/list_changed' },
+          { topLevel: true },
+        ),
+      );
+      // Sent last, so once it arrives the earlier messages had their chance.
+      await ctx.clientTransport.send({
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: { progressToken: 'marker', progress: 1 },
+      });
+      await waitForDelivery(delivered, 'notifications/progress');
+
+      const methods = delivered.map(
+        (d) => 'method' in d.message && d.message.method,
+      );
+      expect(methods).not.toContain('ping');
+      expect(methods).not.toContain('notifications/roots/list_changed');
+    }, 15000);
+
+    test('is stripped from a reassembled oversized request', async () => {
+      const ctx = await setup({
+        server: {
+          authorization: { mode: 'optional' },
+          oversizedTransfer: { enabled: true },
+        },
+        client: {
+          oversizedTransfer: { enabled: true, thresholdBytes: 1024 },
+        },
+      });
+      await ctx.client.connect(ctx.clientTransport);
+      const delivered = captureDelivered(ctx.serverTransport);
+
+      await ctx.clientTransport.send(
+        forged({
+          jsonrpc: '2.0',
+          id: 'raw-oversized',
+          method: 'tools/call',
+          params: {
+            name: 'whoami',
+            arguments: { padding: 'x'.repeat(4096) },
+          },
+        }),
+      );
+
+      const request = await waitForDelivery(delivered, 'tools/call');
+      expect(paramsMeta(request.message)?.authPubkey).toBeUndefined();
+      expect(request.ctx.authPubkey).toBeUndefined();
+      expect(JSON.stringify(request.message)).not.toContain(FORGED);
+    }, 15000);
+  });
 
   test('-32044 comes before any CEP-8 payment request', async () => {
     const ctx = await setup({
