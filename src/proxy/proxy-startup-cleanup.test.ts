@@ -1,7 +1,7 @@
 import {NostrMCPProxy}from "./index.js";
 import{test,expect} from "bun:test";
 import {PrivateKeySigner} from "../signer/index.js";
-
+import {DEFAULT_TIMEOUT_MS} from "../core/constants.js";
 test('cleans up the relay subscription',async()=>{
     const signer = new PrivateKeySigner('1'.padEnd(64,'0'));
     const hostError = new Error('MCP host startup failed');
@@ -45,6 +45,9 @@ test('cleans up the relay subscription',async()=>{
   try {
     await expect(proxy.start()).rejects.toThrow(hostError.message);
     expect(activeSubscriptions).toBe(0);
+    await expect(proxy.start()).rejects.toThrow(
+  'Create a new proxy instance to retry.',
+);
   } finally {
     await proxy.stop();
   }
@@ -198,3 +201,102 @@ test('releases a subscription that opens after MCP host startup fails', async ()
   await proxy.stop();
 }
 });
+
+
+test('rejects a duplicate start and keeps the subscription open', async () => {
+  const signer = new PrivateKeySigner('1'.padStart(64, '0'));
+  let subscriptionClosed = false;
+
+  const proxy = new NostrMCPProxy({
+    mcpHostTransport: {
+      async start() {},
+      async close() {},
+      async send() {},
+    },
+    nostrTransportOptions: {
+      signer,
+      serverPubkey: await signer.getPublicKey(),
+      relayHandler: {
+        getRelayUrls: () => ['ws://127.0.0.1'],
+        async connect() {},
+        async disconnect() {},
+        async publish() {},
+        async subscribe() {
+          return () => {
+            subscriptionClosed = true;
+          };
+        },
+        unsubscribe() {},
+      },
+    },
+  });
+
+  try {
+    await proxy.start();
+    await expect(proxy.start()).rejects.toThrow('Create a new proxy instance to retry.');
+    expect(subscriptionClosed).toBe(false);
+  } finally {
+    await proxy.stop();
+  }
+});
+test('closes the MCP host if it starts after the proxy times out', async () => {
+  const signer = new PrivateKeySigner('1'.padStart(64, '0'));
+  const relayError = new Error('Relay connection failed');
+  let hostCloseCalls = 0;
+
+  let finishHostStart!: () => void;
+  const hostStarting = new Promise<void>((resolve) => {
+    finishHostStart = resolve;
+  });
+
+  let markHostClosed!: () => void;
+  const hostClosed = new Promise<void>((resolve) => {
+    markHostClosed = resolve;
+  });
+
+  const proxy = new NostrMCPProxy({
+    mcpHostTransport: {
+      async start() {
+        await hostStarting;
+      },
+      async close() {
+        hostCloseCalls++;
+        markHostClosed();
+      },
+      async send() {},
+    },
+    nostrTransportOptions: {
+      signer,
+      serverPubkey: await signer.getPublicKey(),
+      relayHandler: {
+        getRelayUrls: () => ['ws://127.0.0.1'],
+        async connect() {
+          throw relayError;
+        },
+        async disconnect() {},
+        async publish() {},
+        async subscribe() {
+          return () => {};
+        },
+        unsubscribe() {},
+      },
+    },
+  });
+
+  try {
+  await expect(proxy.start()).rejects.toMatchObject({
+    message: 'Both transports failed to start',
+    errors: [new Error('MCP host transport startup timed out'), relayError],
+  });
+  expect(hostCloseCalls).toBe(0);
+
+  await expect(proxy.start()).rejects.toThrow('Create a new proxy instance to retry.');
+
+  finishHostStart();
+  await hostClosed;
+  expect(hostCloseCalls).toBe(1);
+} finally {
+  finishHostStart();
+  await proxy.stop();
+}
+}, DEFAULT_TIMEOUT_MS+2000);

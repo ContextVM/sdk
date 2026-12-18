@@ -22,7 +22,7 @@ import {
 } from './base-nostr-transport.js';
 import { NostrEvent } from 'nostr-tools';
 
-import { LogLevel } from '../core/utils/logger.js';
+import { logger, LogLevel } from '../core/utils/logger.js';
 
 import {
   ClientCorrelationStore,
@@ -352,7 +352,7 @@ export class NostrClientTransport
       ]);
       this.logger.info('Client pubkey:', pubkey);
       const filters = this.createSubscriptionFilters(pubkey);
-
+      try{
       await this.subscribe(filters, async (event) => {
         try {
           await this.processIncomingEvent(event);
@@ -367,6 +367,13 @@ export class NostrClientTransport
           );
         }
       });
+      }
+      catch(error){
+        try{
+        await this.disconnect();
+        } catch (err) {logger.error('Error disconnecting after subscription failure',{err});}
+        throw error;
+      }
     } catch (error) {
       this.onerror?.(error instanceof Error ? error : new Error(String(error)));
       this.logAndRethrowError('Error starting NostrClientTransport', error);
