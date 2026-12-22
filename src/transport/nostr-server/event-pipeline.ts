@@ -25,6 +25,7 @@ export interface ServerEventPipelineDeps {
   seenEventIds: EventDedupCache;
   encryptionMode: EncryptionMode;
   giftWrapMode: GiftWrapMode;
+  getServerPubkey: () => Promise<string>;
   logger: Logger;
   onerror?: (error: Error) => void;
 }
@@ -36,6 +37,11 @@ export interface UnwrappedEvent {
   wrapKind?: number;
 }
 
+// Accept any matching recipient tag for compatibility with multi-recipient senders.
+function isAddressedTo(event: NostrEvent, pubkey: string): boolean {
+  return event.tags.some((tag) => tag[0] === 'p' && tag[1] === pubkey);
+}
+
 /** Handles gift-wrap decryption, signature verification, and dedup for the server transport. */
 export class ServerEventPipeline {
   constructor(private deps: ServerEventPipelineDeps) {}
@@ -45,6 +51,7 @@ export class ServerEventPipeline {
    */
   public async unwrap(event: NostrEvent): Promise<UnwrappedEvent | null> {
     try {
+      const serverPubkey = await this.deps.getServerPubkey();
       if (
         event.kind === GIFT_WRAP_KIND ||
         event.kind === EPHEMERAL_GIFT_WRAP_KIND
@@ -60,6 +67,14 @@ export class ServerEventPipeline {
           return null;
         }
 
+        if (!isAddressedTo(event, serverPubkey)) {
+          this.deps.logger.debug('Skipping gift wrap not addressed to server', {
+            eventId: event.id,
+            pubkey: event.pubkey,
+          });
+          return null;
+        }
+
         // Tier 1: deduplicate gift-wrap envelopes before expensive decryption
         // (count-bounded because NIP-59 randomizes outer created_at).
         if (this.deps.seenOuterEventIds.has(event.id)) {
@@ -70,9 +85,9 @@ export class ServerEventPipeline {
         }
         this.deps.seenOuterEventIds.set(event.id, true);
 
-        return await this.handleEncryptedEvent(event);
+        return await this.handleEncryptedEvent(event, serverPubkey);
       } else {
-        return this.handleUnencryptedEvent(event);
+        return this.handleUnencryptedEvent(event, serverPubkey);
       }
     } catch (error) {
       this.deps.logger.error('Error in event pipeline unwrap', {
@@ -100,6 +115,7 @@ export class ServerEventPipeline {
 
   private async handleEncryptedEvent(
     event: NostrEvent,
+    serverPubkey: string,
   ): Promise<UnwrappedEvent | null> {
     if (this.deps.encryptionMode === EncryptionMode.DISABLED) {
       this.deps.logger.error(
@@ -130,6 +146,15 @@ export class ServerEventPipeline {
         return null;
       }
 
+      if (!isAddressedTo(currentEvent, serverPubkey)) {
+        this.deps.logger.debug('Skipping inner event not addressed to server', {
+          outerEventId: event.id,
+          innerEventId: currentEvent.id,
+          innerPubkey: currentEvent.pubkey,
+        });
+        return null;
+      }
+
       // Tier 2: age-bounded dedup keyed on the verified inner event's created_at.
       if (this.deps.seenEventIds.has(currentEvent.id)) {
         this.deps.logger.debug('Skipping duplicate decrypted inner event', {
@@ -157,7 +182,10 @@ export class ServerEventPipeline {
     }
   }
 
-  private handleUnencryptedEvent(event: NostrEvent): UnwrappedEvent | null {
+  private handleUnencryptedEvent(
+    event: NostrEvent,
+    serverPubkey: string,
+  ): UnwrappedEvent | null {
     if (this.deps.encryptionMode === EncryptionMode.REQUIRED) {
       this.deps.logger.error(
         `Received unencrypted message from ${event.pubkey} but encryption is required. Ignoring.`,
@@ -172,6 +200,14 @@ export class ServerEventPipeline {
           pubkey: event.pubkey,
         },
       );
+      return null;
+    }
+
+    if (!isAddressedTo(event, serverPubkey)) {
+      this.deps.logger.debug('Skipping event not addressed to server', {
+        eventId: event.id,
+        pubkey: event.pubkey,
+      });
       return null;
     }
 
