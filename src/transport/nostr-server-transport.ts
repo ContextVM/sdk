@@ -239,6 +239,7 @@ export class NostrServerTransport
   private readonly capabilityNegotiator: ServerCapabilityNegotiator;
   private readonly openStreamFactory: ServerOpenStreamFactory;
   private readonly eventPipeline: ServerEventPipeline;
+  private serverPubkey?: string;
   private readonly inboundCoordinator: ServerInboundCoordinator;
   private readonly inboundNotificationDispatcher: InboundNotificationDispatcher;
   private readonly outboundResponseRouter: OutboundResponseRouter;
@@ -421,6 +422,10 @@ export class NostrServerTransport
         this.inboundCoordinator.handleIncomingNotification.bind(
           this.inboundCoordinator,
         ),
+      authorizeReassembledMessage:
+        this.inboundCoordinator.authorizeReassembledMessage.bind(
+          this.inboundCoordinator,
+        ),
       cleanupDroppedRequest: this.inboundCoordinator.cleanupDroppedRequest.bind(
         this.inboundCoordinator,
       ),
@@ -480,6 +485,7 @@ export class NostrServerTransport
       seenEventIds: this.seenEventIds,
       encryptionMode: this.encryptionMode,
       giftWrapMode: this.giftWrapMode,
+      getServerPubkey: () => this.getServerPubkey(),
       logger: this.logger,
       onerror: (error) => this.onerror?.(error),
     });
@@ -564,6 +570,7 @@ export class NostrServerTransport
         this.connect(),
         this.getPublicKey(),
       ]);
+      this.serverPubkey = pubkey;
       this.logger.info('Server pubkey:', pubkey);
       // Subscribe to events targeting this server's public key
       const filters = this.createSubscriptionFilters(pubkey);
@@ -895,6 +902,13 @@ export class NostrServerTransport
       undefined,
       giftWrapKind,
     );
+  }
+
+  private async getServerPubkey(): Promise<string> {
+    if (!this.serverPubkey) {
+      this.serverPubkey = await this.getPublicKey();
+    }
+    return this.serverPubkey;
   }
 
   /**
