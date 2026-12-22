@@ -21,38 +21,37 @@ describe('EventDedupCache', () => {
     expect(() => new EventDedupCache(100, 1)).not.toThrow();
   });
 
-  test('enforces maxEntries DoS backstop by evicting oldest entries first within the age window', () => {
+  test('fails closed at maxEntries without evicting retained entries', () => {
     const cache = new EventDedupCache(RESUBSCRIBE_SINCE_GUARD_SECONDS, 3);
     const t0 = 1_700_000_000;
 
     // Two events share t0, one at t0 + 1 -> fills cap of 3.
-    cache.add('evt-1', t0);
-    cache.add('evt-2', t0);
-    cache.add('evt-3', t0 + 1);
+    expect(cache.add('evt-1', t0)).toBe(true);
+    expect(cache.add('evt-2', t0)).toBe(true);
+    expect(cache.add('evt-3', t0 + 1)).toBe(true);
     expect(cache.size).toBe(3);
 
-    // 4th event within the age window evicts evt-1 (oldest in t0 bucket).
-    cache.add('evt-4', t0 + 2);
+    // At capacity new events are rejected; retained live IDs are never evicted.
+    expect(cache.add('evt-4', t0 + 2)).toBe(false);
+    expect(cache.add('evt-5', t0 + 3)).toBe(false);
     expect(cache.size).toBe(3);
-    expect(cache.has('evt-1')).toBe(false);
+    expect(cache.has('evt-1')).toBe(true);
     expect(cache.has('evt-2')).toBe(true);
     expect(cache.has('evt-3')).toBe(true);
-    expect(cache.has('evt-4')).toBe(true);
+    expect(cache.has('evt-4')).toBe(false);
+    expect(cache.has('evt-5')).toBe(false);
 
-    // 5th event evicts evt-2 (emptying and popping t0 bucket).
-    cache.add('evt-5', t0 + 3);
-    expect(cache.size).toBe(3);
+    // Once the watermark prunes expired entries, new IDs are admitted again.
+    expect(
+      cache.add(
+        'evt-6',
+        t0 + RESUBSCRIBE_SINCE_GUARD_SECONDS + 2,
+      ),
+    ).toBe(true);
+    expect(cache.size).toBe(1);
+    expect(cache.has('evt-1')).toBe(false);
     expect(cache.has('evt-2')).toBe(false);
-    expect(cache.has('evt-3')).toBe(true);
-    expect(cache.has('evt-4')).toBe(true);
-    expect(cache.has('evt-5')).toBe(true);
-
-    // 6th event evicts evt-3 (next oldest bucket t0 + 1).
-    cache.add('evt-6', t0 + 4);
-    expect(cache.size).toBe(3);
     expect(cache.has('evt-3')).toBe(false);
-    expect(cache.has('evt-4')).toBe(true);
-    expect(cache.has('evt-5')).toBe(true);
     expect(cache.has('evt-6')).toBe(true);
   });
 

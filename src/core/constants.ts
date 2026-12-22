@@ -139,6 +139,11 @@ export const DEFAULT_LRU_SIZE = 5000;
 export const RESUBSCRIBE_SINCE_GUARD_SECONDS = 1800;
 
 /**
+ * Accepted clock skew for inbound event timestamps and the transport startup floor.
+ */
+export const DEFAULT_CLOCK_SKEW_SECONDS = 60;
+
+/**
  * Legacy capacity for count-based transport dedup caches.
  * @deprecated Transports now use age-bounded deduplication keyed by
  * `RESUBSCRIBE_SINCE_GUARD_SECONDS` for verified events and `DEFAULT_LRU_SIZE`

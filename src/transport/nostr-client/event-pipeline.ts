@@ -11,6 +11,12 @@ import {
 } from '../../core/index.js';
 import { withTimeout } from '../../core/utils/utils.js';
 import { type EventDedupCache } from '../event-dedup-cache.js';
+import {
+  type EventFreshness,
+  isAddressedTo,
+  isCtxvmMessageKind,
+  isFreshEvent,
+} from '../inbound-event-validation.js';
 
 /** Dependencies for the client-side event decryption and verification pipeline. */
 export interface ClientEventPipelineDeps {
@@ -20,6 +26,9 @@ export interface ClientEventPipelineDeps {
   /** Tier 2 age-bounded dedup cache for verified inner and unencrypted events. */
   seenEventIds: EventDedupCache;
   serverPubkey: string;
+  getClientPubkey: () => Promise<string>;
+  getStartedAt: () => number;
+  freshness: EventFreshness;
   giftWrapMode: GiftWrapMode;
   logger: Logger;
   onerror?: (error: Error) => void;
@@ -30,7 +39,7 @@ export interface UnwrappedClientEvent {
   event: NostrEvent;
 }
 
-/** Handles gift-wrap decryption, signature verification, and server-pubkey gating for the client transport. */
+/** Handles gift-wrap decryption, validation, and sender/recipient gating for the client transport. */
 export class ClientEventPipeline {
   constructor(private deps: ClientEventPipelineDeps) {}
 
@@ -47,6 +56,19 @@ export class ClientEventPipeline {
   public async unwrap(event: NostrEvent): Promise<UnwrappedClientEvent | null> {
     try {
       if (
+        !isCtxvmMessageKind(event.kind) &&
+        event.kind !== GIFT_WRAP_KIND &&
+        event.kind !== EPHEMERAL_GIFT_WRAP_KIND
+      ) {
+        this.deps.logger.debug('Skipping unsupported outer event kind', {
+          eventId: event.id,
+          kind: event.kind,
+        });
+        return null;
+      }
+
+      const clientPubkey = await this.deps.getClientPubkey();
+      if (
         event.kind === GIFT_WRAP_KIND ||
         event.kind === EPHEMERAL_GIFT_WRAP_KIND
       ) {
@@ -61,6 +83,14 @@ export class ClientEventPipeline {
           return null;
         }
 
+        if (!isAddressedTo(event, clientPubkey)) {
+          this.deps.logger.debug('Skipping gift wrap not addressed to client', {
+            eventId: event.id,
+            pubkey: event.pubkey,
+          });
+          return null;
+        }
+
         // Tier 1: deduplicate gift-wrap envelopes before expensive decryption
         // (count-bounded because NIP-59 randomizes outer created_at).
         if (this.deps.seenOuterEventIds.has(event.id)) {
@@ -71,9 +101,9 @@ export class ClientEventPipeline {
         }
         this.deps.seenOuterEventIds.set(event.id, true);
 
-        return await this.handleEncryptedEvent(event);
+        return await this.handleEncryptedEvent(event, clientPubkey);
       }
-      return this.handleUnencryptedEvent(event);
+      return this.handleUnencryptedEvent(event, clientPubkey);
     } catch (error) {
       this.deps.logger.error('Error in event pipeline unwrap (client)', {
         error: error instanceof Error ? error.message : String(error),
@@ -93,6 +123,7 @@ export class ClientEventPipeline {
 
   private async handleEncryptedEvent(
     event: NostrEvent,
+    clientPubkey: string,
   ): Promise<UnwrappedClientEvent | null> {
     try {
       const decryptedContent = await withTimeout(
@@ -119,6 +150,36 @@ export class ClientEventPipeline {
 
       if (!this.isFromExpectedServer(nostrEvent)) return null;
 
+      if (!isCtxvmMessageKind(nostrEvent.kind)) {
+        this.deps.logger.debug('Skipping inner event with unsupported kind', {
+          outerEventId: event.id,
+          innerEventId: nostrEvent.id,
+          kind: nostrEvent.kind,
+        });
+        return null;
+      }
+
+      if (!isAddressedTo(nostrEvent, clientPubkey)) {
+        this.deps.logger.debug('Skipping inner event not addressed to client', {
+          outerEventId: event.id,
+          innerEventId: nostrEvent.id,
+          innerPubkey: nostrEvent.pubkey,
+        });
+        return null;
+      }
+
+      if (!this.isFresh(nostrEvent)) {
+        this.deps.logger.debug(
+          'Skipping stale or future-dated inner event',
+          {
+            outerEventId: event.id,
+            innerEventId: nostrEvent.id,
+            createdAt: nostrEvent.created_at,
+          },
+        );
+        return null;
+      }
+
       // Tier 2: age-bounded dedup keyed on the verified inner event's created_at.
       if (this.deps.seenEventIds.has(nostrEvent.id)) {
         this.deps.logger.debug('Skipping duplicate decrypted inner event', {
@@ -127,7 +188,17 @@ export class ClientEventPipeline {
         });
         return null;
       }
-      this.deps.seenEventIds.add(nostrEvent.id, nostrEvent.created_at);
+      if (
+        !this.deps.seenEventIds.add(nostrEvent.id, nostrEvent.created_at)
+      ) {
+        this.deps.logger.warn('Dropping inbound event: dedup cache rejected it', {
+          outerEventId: event.id,
+          innerEventId: nostrEvent.id,
+          createdAt: nostrEvent.created_at,
+          cacheSize: this.deps.seenEventIds.size,
+        });
+        return null;
+      }
 
       return { event: nostrEvent };
     } catch (decryptError) {
@@ -151,6 +222,7 @@ export class ClientEventPipeline {
 
   private handleUnencryptedEvent(
     event: NostrEvent,
+    clientPubkey: string,
   ): UnwrappedClientEvent | null {
     if (!this.isFromExpectedServer(event)) return null;
 
@@ -165,6 +237,25 @@ export class ClientEventPipeline {
       return null;
     }
 
+    if (!isAddressedTo(event, clientPubkey)) {
+      this.deps.logger.debug('Skipping event not addressed to client', {
+        eventId: event.id,
+        pubkey: event.pubkey,
+      });
+      return null;
+    }
+
+    if (!this.isFresh(event)) {
+      this.deps.logger.debug(
+        'Skipping stale or future-dated unencrypted event',
+        {
+          eventId: event.id,
+          createdAt: event.created_at,
+        },
+      );
+      return null;
+    }
+
     // Deduplicate plain inbound deliveries before dispatch. The id is marked
     // only after the signature check so a bad-signature copy delivered first
     // cannot suppress the genuine event (same ordering as the server).
@@ -174,9 +265,25 @@ export class ClientEventPipeline {
       });
       return null;
     }
-    this.deps.seenEventIds.add(event.id, event.created_at);
+    if (!this.deps.seenEventIds.add(event.id, event.created_at)) {
+      this.deps.logger.warn('Dropping inbound event: dedup cache rejected it', {
+        eventId: event.id,
+        createdAt: event.created_at,
+        cacheSize: this.deps.seenEventIds.size,
+      });
+      return null;
+    }
 
     return { event };
+  }
+
+  private isFresh(event: NostrEvent): boolean {
+    return isFreshEvent(
+      event,
+      Math.floor(Date.now() / 1000),
+      this.deps.getStartedAt(),
+      this.deps.freshness,
+    );
   }
 
   /**

@@ -173,7 +173,7 @@ describe.serial('NostrServerTransport duplicate response prevention', () => {
     const validInner = finalizeEvent(
       {
         kind: 25910,
-        created_at: 1,
+        created_at: Math.floor(Date.now() / 1000),
         tags: [['p', serverPubkey]],
         content: JSON.stringify({
           jsonrpc: '2.0',
@@ -239,7 +239,7 @@ describe.serial('NostrServerTransport duplicate response prevention', () => {
   function makeUnencryptedRequest(
     id: number,
     clientSk: Uint8Array = generateSecretKey(),
-    createdAt = 1,
+    createdAt = Math.floor(Date.now() / 1000),
   ): NostrEvent {
     const serverPubkey = getPublicKey(
       Uint8Array.from(Buffer.from('1'.repeat(64), 'hex')),
@@ -316,11 +316,12 @@ describe.serial('NostrServerTransport duplicate response prevention', () => {
 
     // Same client, same JSON-RPC payload, new signed event (e.g. a retry).
     const clientSk = generateSecretKey();
+    const now = Math.floor(Date.now() / 1000);
     await transport['processIncomingEvent'](
-      asDeliveredByRelay(makeUnencryptedRequest(1, clientSk)),
+      asDeliveredByRelay(makeUnencryptedRequest(1, clientSk, now)),
     );
     await transport['processIncomingEvent'](
-      asDeliveredByRelay(makeUnencryptedRequest(1, clientSk, 2)),
+      asDeliveredByRelay(makeUnencryptedRequest(1, clientSk, now + 1)),
     );
 
     expect(onmessage).toHaveBeenCalledTimes(2);
@@ -343,7 +344,7 @@ describe.serial('NostrServerTransport duplicate response prevention', () => {
     const validInner = finalizeEvent(
       {
         kind: 25910,
-        created_at: 1,
+        created_at: Math.floor(Date.now() / 1000),
         tags: [['p', serverPubkey]],
         content: JSON.stringify({
           jsonrpc: '2.0',

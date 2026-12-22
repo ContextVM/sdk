@@ -12,6 +12,7 @@ import { sleep } from '../../core/utils/utils.js';
 import type { InboundMiddlewareFn } from '../middleware.js';
 import type { PaymentInteractionPolicy } from '../../payments/types.js';
 import { AuthorizationPolicy } from './authorization-policy.js';
+import { EventDedupCache } from '../event-dedup-cache.js';
 import { CorrelationStore } from './correlation-store.js';
 import {
   ServerInboundCoordinator,
@@ -31,6 +32,77 @@ const testLogger: Logger = {
 
 const clientPubkey = 'client-pk';
 const resourceUri = 'resource://alpha';
+
+describe('ServerInboundCoordinator dedup claim', () => {
+  test('fails closed at cache capacity without evicting retained IDs', async () => {
+    const seenEventIds = new EventDedupCache(1800, 1);
+    const forwarded: string[] = [];
+    const { coordinator } = createCoordinator({
+      seenEventIds,
+      forwardMessage: async (message) => {
+        if (isJSONRPCRequest(message)) {
+          forwarded.push(String(message.id));
+        }
+        return true;
+      },
+    });
+
+    const firstId = 'a'.repeat(64);
+    const secondId = 'b'.repeat(64);
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent(firstId),
+      false,
+      subscriptionRequest('req-1', 'resources/subscribe', resourceUri),
+    );
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent(secondId),
+      false,
+      subscriptionRequest('req-2', 'resources/subscribe', resourceUri),
+    );
+    await sleep(0);
+
+    expect(seenEventIds.has(firstId)).toBe(true);
+    expect(seenEventIds.has(secondId)).toBe(false);
+    expect(forwarded).toEqual([firstId]);
+
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent(firstId),
+      false,
+      subscriptionRequest('req-3', 'resources/subscribe', resourceUri),
+    );
+    await sleep(0);
+    expect(forwarded).toEqual([firstId]);
+  });
+
+  test('does not claim dedup IDs for unauthorized events', async () => {
+    const seenEventIds = new EventDedupCache();
+    const forwarded: string[] = [];
+    const { coordinator, subscriptions } = createCoordinator({
+      authorizationPolicy: new AuthorizationPolicy({
+        allowedPublicKeys: new Set(['other-pk']),
+      }),
+      seenEventIds,
+      forwardMessage: async (message) => {
+        if (isJSONRPCRequest(message)) {
+          forwarded.push(String(message.id));
+        }
+        return true;
+      },
+    });
+    subscriptions.subscribe(clientPubkey, resourceUri);
+
+    await coordinator.authorizeAndProcessEvent(
+      requestEvent('a'.repeat(64)),
+      false,
+      subscriptionRequest('req-1', 'resources/read', resourceUri),
+    );
+    await sleep(0);
+
+    expect(seenEventIds.size).toBe(0);
+    expect(forwarded).toHaveLength(0);
+    expect(subscriptions.getSubscribers(resourceUri)).toEqual(new Set());
+  });
+});
 
 function requestEvent(id: string, pubkey = clientPubkey): NostrEvent {
   return {
@@ -54,6 +126,7 @@ function subscriptionRequest(
 
 function createCoordinator(options?: {
   authorizationPolicy?: AuthorizationPolicy;
+  seenEventIds?: EventDedupCache;
   inboundMiddlewares?: InboundMiddlewareFn[];
   supportedPaymentInteraction?: PaymentInteractionPolicy;
   sendMcpMessage?: ServerInboundCoordinatorDeps['sendMcpMessage'];
@@ -73,6 +146,7 @@ function createCoordinator(options?: {
     subscriptionStore: subscriptions,
     authorizationPolicy:
       options?.authorizationPolicy ?? new AuthorizationPolicy(),
+    seenEventIds: options?.seenEventIds ?? new EventDedupCache(),
     openStreamFactory: {
       createWriterIfEnabled: () => undefined,
       inputStreamIfEnabled: () => undefined,

@@ -29,6 +29,10 @@ import {
 import { ClientSession, SessionStore } from './nostr-server/session-store.js';
 import { LruCache } from '../core/utils/lru-cache.js';
 import { EventDedupCache } from './event-dedup-cache.js';
+import {
+  type EventFreshness,
+  resolveEventFreshness,
+} from './inbound-event-validation.js';
 import { ApplesauceRelayPool } from '../relay/applesauce-relay-pool.js';
 import {
   AuthorizationPolicy,
@@ -223,10 +227,12 @@ export class NostrServerTransport
   private readonly seenOuterEventIds = new LruCache<true>(DEFAULT_LRU_SIZE);
 
   /**
-   * Tier 2: Authoritative age-bounded dedup for verified inner and unencrypted events.
-   * Retention matches the 30-minute relay reconnect replay window.
+   * Tier 2: Authoritative age-bounded dedup for verified inner and unencrypted
+   * events, claimed after authorization. Retention matches the freshness window.
    */
-  private readonly seenEventIds = new EventDedupCache();
+  private readonly seenEventIds: EventDedupCache;
+  private readonly freshness: EventFreshness;
+  private startedAt = Math.floor(Date.now() / 1000);
 
   /** Receives inbound oversized-transfer frames from clients (client→server requests). */
   private readonly oversizedReceiver: OversizedTransferReceiver;
@@ -239,6 +245,7 @@ export class NostrServerTransport
   private readonly capabilityNegotiator: ServerCapabilityNegotiator;
   private readonly openStreamFactory: ServerOpenStreamFactory;
   private readonly eventPipeline: ServerEventPipeline;
+  private serverPubkey?: string;
   private readonly inboundCoordinator: ServerInboundCoordinator;
   private readonly inboundNotificationDispatcher: InboundNotificationDispatcher;
   private readonly outboundResponseRouter: OutboundResponseRouter;
@@ -252,6 +259,9 @@ export class NostrServerTransport
     if (options.inboundMiddleware) {
       this.inboundMiddlewares.push(options.inboundMiddleware);
     }
+
+    this.freshness = resolveEventFreshness(options.eventFreshness);
+    this.seenEventIds = new EventDedupCache(this.freshness.maxAgeSeconds);
 
     // Initialize authorization policy
     this.authorizationPolicy = new AuthorizationPolicy({
@@ -384,6 +394,7 @@ export class NostrServerTransport
       correlationStore: this.correlationStore,
       subscriptionStore: this.subscriptionStore,
       authorizationPolicy: this.authorizationPolicy,
+      seenEventIds: this.seenEventIds,
       openStreamFactory: this.openStreamFactory,
       inboundMiddlewares: this.inboundMiddlewares,
       injectClientPubkey: this.injectClientPubkey,
@@ -419,6 +430,10 @@ export class NostrServerTransport
       ),
       handleIncomingNotification:
         this.inboundCoordinator.handleIncomingNotification.bind(
+          this.inboundCoordinator,
+        ),
+      authorizeReassembledMessage:
+        this.inboundCoordinator.authorizeReassembledMessage.bind(
           this.inboundCoordinator,
         ),
       cleanupDroppedRequest: this.inboundCoordinator.cleanupDroppedRequest.bind(
@@ -477,9 +492,11 @@ export class NostrServerTransport
     this.eventPipeline = new ServerEventPipeline({
       signer: this.signer,
       seenOuterEventIds: this.seenOuterEventIds,
-      seenEventIds: this.seenEventIds,
       encryptionMode: this.encryptionMode,
       giftWrapMode: this.giftWrapMode,
+      getServerPubkey: () => this.getServerPubkey(),
+      getStartedAt: () => this.startedAt,
+      freshness: this.freshness,
       logger: this.logger,
       onerror: (error) => this.onerror?.(error),
     });
@@ -564,6 +581,8 @@ export class NostrServerTransport
         this.connect(),
         this.getPublicKey(),
       ]);
+      this.serverPubkey = pubkey;
+      this.startedAt = Math.floor(Date.now() / 1000);
       this.logger.info('Server pubkey:', pubkey);
       // Subscribe to events targeting this server's public key
       const filters = this.createSubscriptionFilters(pubkey);
@@ -895,6 +914,13 @@ export class NostrServerTransport
       undefined,
       giftWrapKind,
     );
+  }
+
+  private async getServerPubkey(): Promise<string> {
+    if (!this.serverPubkey) {
+      this.serverPubkey = await this.getPublicKey();
+    }
+    return this.serverPubkey;
   }
 
   /**
