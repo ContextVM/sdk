@@ -11,10 +11,14 @@ import { type SessionStore, type ClientSession } from './session-store.js';
 import { NOSTR_TAGS } from '../../core/constants.js';
 import { type CorrelationStore } from './correlation-store.js';
 import { type SubscriptionStore } from './subscription-store.js';
-import { type AuthorizationPolicy } from './authorization-policy.js';
+import {
+  type AuthorizationDecision,
+  type AuthorizationPolicy,
+} from './authorization-policy.js';
 import { type ServerOpenStreamFactory } from './open-stream-factory.js';
 import { type InboundNotificationDispatcher } from './inbound-notification-dispatcher.js';
 import { type InboundMiddlewareFn } from '../middleware.js';
+import { type EventDedupCache } from '../event-dedup-cache.js';
 import {
   injectClientPubkey,
   injectRequestEventId,
@@ -41,6 +45,8 @@ export interface ServerInboundCoordinatorDeps {
   correlationStore: CorrelationStore;
   subscriptionStore: SubscriptionStore;
   authorizationPolicy: AuthorizationPolicy;
+  /** Authoritative dedup cache; only authorized events may claim an ID. */
+  seenEventIds: EventDedupCache;
   openStreamFactory: ServerOpenStreamFactory;
   inboundMiddlewares: InboundMiddlewareFn[];
   injectClientPubkey: boolean;
@@ -111,53 +117,32 @@ export class ServerInboundCoordinator {
       );
 
       if (!authDecision.allowed) {
-        // A denied pubkey is a revocation: drop its subscriptions now instead
-        // of letting it keep receiving resource updates until session eviction.
-        this.deps.subscriptionStore.removeForClient(event.pubkey);
-        this.deps.logger.error(
-          `Unauthorized message from ${event.pubkey}, message: ${JSON.stringify(mcpMessage)}. Ignoring.`,
+        this.handleUnauthorizedMessage(
+          event,
+          isEncrypted,
+          mcpMessage,
+          authDecision,
+          wrapKind,
         );
+        return;
+      }
 
-        if (
-          'shouldReplyUnauthorized' in authDecision &&
-          authDecision.shouldReplyUnauthorized &&
-          isJSONRPCRequest(mcpMessage)
-        ) {
-          const errorResponse: JSONRPCErrorResponse = {
-            jsonrpc: '2.0',
-            id: mcpMessage.id,
-            error: {
-              code: -32000,
-              message: 'Unauthorized',
-            },
-          };
-
-          const tags = this.deps.createResponseTags(event.pubkey, event.id);
-          this.deps
-            .sendMcpMessage(
-              errorResponse,
-              event.pubkey,
-              CTXVM_MESSAGES_KIND,
-              tags,
-              isEncrypted,
-              undefined,
-              mirrorRequestWrapKind(
-                isEncrypted,
-                this.deps.giftWrapMode,
-                wrapKind,
-              ),
-            )
-            .catch((err) => {
-              this.deps.logger.error('Failed to send unauthorized response', {
-                error: err instanceof Error ? err.message : String(err),
-                pubkey: event.pubkey,
-                eventId: event.id,
-              });
-              this.deps.onerror?.(
-                new Error(`Failed to send unauthorized response: ${err}`),
-              );
-            });
-        }
+      // Claim after authorization so unauthorized senders cannot fill or flush
+      // the dedup cache; the cache fails closed at capacity.
+      if (this.deps.seenEventIds.has(event.id)) {
+        this.deps.logger.debug('Skipping duplicate inbound event', {
+          eventId: event.id,
+          pubkey: event.pubkey,
+        });
+        return;
+      }
+      if (!this.deps.seenEventIds.add(event.id, event.created_at)) {
+        this.deps.logger.warn('Dropping inbound event: dedup cache rejected it', {
+          eventId: event.id,
+          pubkey: event.pubkey,
+          createdAt: event.created_at,
+          cacheSize: this.deps.seenEventIds.size,
+        });
         return;
       }
 
@@ -380,7 +365,7 @@ export class ServerInboundCoordinator {
 
         const intercepted = this.inboundNotificationDispatcher?.tryIntercept(
           inboundMessage,
-          { event, session, shouldSendAccept, wrapKind },
+          { event, session, shouldSendAccept, isEncrypted, wrapKind },
           (msg) => dispatch(0, msg),
         );
         if (intercepted) return;
@@ -415,6 +400,89 @@ export class ServerInboundCoordinator {
       this.deps.onerror?.(
         error instanceof Error ? error : new Error(String(error)),
       );
+    }
+  }
+
+  /**
+   * Re-authorizes a message reassembled from transport frames before dispatch.
+   * Returns false after applying normal denial handling when rejected.
+   */
+  public async authorizeReassembledMessage(
+    event: NostrEvent,
+    isEncrypted: boolean,
+    message: JSONRPCMessage,
+    wrapKind?: number,
+  ): Promise<boolean> {
+    const authDecision = await this.deps.authorizationPolicy.authorize(
+      event.pubkey,
+      message,
+    );
+    if (!authDecision.allowed) {
+      this.handleUnauthorizedMessage(
+        event,
+        isEncrypted,
+        message,
+        authDecision,
+        wrapKind,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private handleUnauthorizedMessage(
+    event: NostrEvent,
+    isEncrypted: boolean,
+    mcpMessage: JSONRPCMessage,
+    authDecision: AuthorizationDecision,
+    wrapKind?: number,
+  ): void {
+    // A denied pubkey is a revocation: drop its subscriptions now instead
+    // of letting it keep receiving resource updates until session eviction.
+    this.deps.subscriptionStore.removeForClient(event.pubkey);
+    this.deps.logger.error(
+      `Unauthorized message from ${event.pubkey}, message: ${JSON.stringify(mcpMessage)}. Ignoring.`,
+    );
+
+    if (
+      'shouldReplyUnauthorized' in authDecision &&
+      authDecision.shouldReplyUnauthorized &&
+      isJSONRPCRequest(mcpMessage)
+    ) {
+      const errorResponse: JSONRPCErrorResponse = {
+        jsonrpc: '2.0',
+        id: mcpMessage.id,
+        error: {
+          code: -32000,
+          message: 'Unauthorized',
+        },
+      };
+
+      const tags = this.deps.createResponseTags(event.pubkey, event.id);
+      this.deps
+        .sendMcpMessage(
+          errorResponse,
+          event.pubkey,
+          CTXVM_MESSAGES_KIND,
+          tags,
+          isEncrypted,
+          undefined,
+          mirrorRequestWrapKind(
+            isEncrypted,
+            this.deps.giftWrapMode,
+            wrapKind,
+          ),
+        )
+        .catch((err) => {
+          this.deps.logger.error('Failed to send unauthorized response', {
+            error: err instanceof Error ? err.message : String(err),
+            pubkey: event.pubkey,
+            eventId: event.id,
+          });
+          this.deps.onerror?.(
+            new Error(`Failed to send unauthorized response: ${err}`),
+          );
+        });
     }
   }
 

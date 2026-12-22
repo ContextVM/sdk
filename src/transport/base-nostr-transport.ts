@@ -30,6 +30,7 @@ import {
 import { TaskQueue } from '../core/utils/task-queue.js';
 import { ApplesauceRelayPool } from '../relay/applesauce-relay-pool.js';
 import { PrivateKeySigner } from '../signer/private-key-signer.js';
+import type { EventFreshnessOptions } from './inbound-event-validation.js';
 
 /**
  * Parameters for {@link BaseNostrTransport.resolveSafeOversizedChunkSize}.
@@ -64,6 +65,8 @@ export interface BaseNostrTransportOptions {
   encryptionMode?: EncryptionMode;
   giftWrapMode?: GiftWrapMode;
   logLevel?: LogLevel;
+  /** Options controlling inbound signed-event timestamp validation. */
+  eventFreshness?: EventFreshnessOptions;
 }
 
 /**

@@ -13,6 +13,21 @@ import {
   isJSONRPCRequest,
   isJSONRPCNotification,
 } from '@contextvm/mcp-sdk/types.js';
+import { OpenStreamReceiver } from '../open-stream/index.js';
+import { OversizedTransferReceiver } from '../oversized-transfer/index.js';
+
+// Transport control frames are not MCP capabilities and must never bypass
+// pubkey authorization via capability exclusions.
+function isTransportFrameMessage(message: JSONRPCMessage): boolean {
+  if (!isJSONRPCNotification(message)) {
+    return false;
+  }
+  return (
+    message.method === 'notifications/progress' &&
+    (OversizedTransferReceiver.isOversizedFrame(message) ||
+      OpenStreamReceiver.isOpenStreamFrame(message))
+  );
+}
 
 /**
  * Represents a capability exclusion pattern that can bypass whitelisting.
@@ -155,6 +170,7 @@ export class AuthorizationPolicy {
     // Check if the message should bypass whitelisting due to excluded capabilities
     const shouldBypassWhitelisting =
       hasCapabilityExclusionRules &&
+      !isTransportFrameMessage(message) &&
       (isJSONRPCRequest(message) || isJSONRPCNotification(message)) &&
       (await this.isCapabilityExcluded(
         message.method,
