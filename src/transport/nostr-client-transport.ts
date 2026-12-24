@@ -352,21 +352,31 @@ export class NostrClientTransport
       ]);
       this.logger.info('Client pubkey:', pubkey);
       const filters = this.createSubscriptionFilters(pubkey);
-
-      await this.subscribe(filters, async (event) => {
+      try {
+        await this.subscribe(filters, async (event) => {
+          try {
+            await this.processIncomingEvent(event);
+          } catch (error) {
+            this.logger.error('Error processing incoming event', {
+              error: error instanceof Error ? error.message : String(error),
+              stack: error instanceof Error ? error.stack : undefined,
+              eventId: event.id,
+            });
+            this.onerror?.(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+          }
+        });
+      } catch (error) {
         try {
-          await this.processIncomingEvent(event);
-        } catch (error) {
-          this.logger.error('Error processing incoming event', {
-            error: error instanceof Error ? error.message : String(error),
-            stack: error instanceof Error ? error.stack : undefined,
-            eventId: event.id,
+          await this.disconnect();
+        } catch (err) {
+          this.logger.error('Error disconnecting after subscription failure', {
+            err,
           });
-          this.onerror?.(
-            error instanceof Error ? error : new Error(String(error)),
-          );
         }
-      });
+        throw error;
+      }
     } catch (error) {
       this.onerror?.(error instanceof Error ? error : new Error(String(error)));
       this.logAndRethrowError('Error starting NostrClientTransport', error);

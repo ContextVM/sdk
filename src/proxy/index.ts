@@ -7,7 +7,8 @@ import {
 import { withClientPayments } from '../payments/client-payments.js';
 import type { ClientPaymentsOptions } from '../payments/client-payments.js';
 import { createLogger } from '../core/utils/logger.js';
-
+import { withTimeout } from '../core/utils/utils.js';
+import { DEFAULT_TIMEOUT_MS } from '../core/constants.js';
 const logger = createLogger('proxy');
 
 /**
@@ -46,6 +47,7 @@ export interface NostrMCPProxyOptions {
 export class NostrMCPProxy {
   private mcpHostTransport: Transport;
   private nostrTransport: Transport;
+  private isStarted = false;
 
   constructor(options: NostrMCPProxyOptions) {
     this.mcpHostTransport = options.mcpHostTransport;
@@ -66,16 +68,57 @@ export class NostrMCPProxy {
    *
    * @returns Promise that resolves when both transports are started
    */
-  public async start(): Promise<void> {
+  public async start(timeout: number = DEFAULT_TIMEOUT_MS): Promise<void> {
     // Set up message handlers
+    if (this.isStarted)
+      throw new Error(
+        'NostrMCPProxy can only be started once. Create a new proxy instance to retry.',
+      );
     this.setupEventHandlers();
-    // Start both transports
-    await Promise.all([
-      this.mcpHostTransport.start(),
-      this.nostrTransport.start(),
+    const mcp = this.mcpHostTransport;
+    const nostr = this.nostrTransport;
+    this.isStarted = true;
+    const mcpStart = mcp.start();
+    const nostrStart = nostr.start();
+    const [mcpResult, nostrResult] = await Promise.allSettled([
+      withTimeout(mcpStart, timeout, 'MCP host transport startup timed out'),
+      withTimeout(nostrStart, timeout, 'Nostr transport startup timed out'),
     ]);
-
-    logger.info('NostrMCPProxy started.');
+    if (mcpResult.status == 'fulfilled' && nostrResult.status == 'fulfilled') {
+      logger.info('NostrMCPProxy started.');
+      return;
+    }
+    const mcpCleanup = mcpStart
+      .then(
+        () => mcp.close(),
+        () => {},
+      )
+      .catch((err) => logger.error('Error closing MCP host transport:', err));
+    const nostrCleanup = nostrStart
+      .then(
+        () => nostr.close(),
+        () => {},
+      )
+      .catch((err) => logger.error('Error closing Nostr transport:', err));
+    if (mcpResult.status == 'rejected' && nostrResult.status == 'rejected') {
+      throw Object.assign(new Error('Both transports failed to start'), {
+        errors: [mcpResult.reason, nostrResult.reason],
+      });
+    } else if (nostrResult.status == 'rejected') {
+      try {
+        await mcpCleanup;
+      } catch (err) {
+        logger.error('Error closing MCP host transport:', err);
+      }
+      throw nostrResult.reason;
+    } else if (mcpResult.status == 'rejected') {
+      try {
+        await nostrCleanup;
+      } catch (err) {
+        logger.error('Error closing Nostr transport:', err);
+      }
+      throw mcpResult.reason;
+    }
   }
 
   /**
