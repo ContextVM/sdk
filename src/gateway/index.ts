@@ -408,48 +408,56 @@ export class NostrMCPGateway {
   }
 
   /**
-   * Stops the gateway, closing both transports.
+   * Stops the gateway, attempting to close all transports before reporting
+   * the first shutdown error.
    */
   public async stop(): Promise<void> {
-    try {
-      // Stop both transports
-      await this.nostrServerTransport.close();
-
-      if (this.clientTransportPromises?.size) {
-        await Promise.allSettled(this.clientTransportPromises.values());
-        this.clientTransportPromises.clear();
+    const errors: unknown[] = [];
+    const close = async (cleanup: () => Promise<void>): Promise<void> => {
+      try {
+        await cleanup();
+      } catch (error) {
+        errors.push(error);
+        logger.error('Error stopping NostrMCPGateway:', error);
       }
+    };
 
-      if (this.clientTransports) {
-        const closePromises: Promise<void>[] = [];
-        for (const [
-          clientPubkey,
-          transport,
-        ] of this.clientTransports.entries()) {
-          closePromises.push(
-            this.closeTransportForEviction(clientPubkey, transport),
-          );
-        }
-        this.clientTransports.clear();
-        await Promise.all(closePromises);
-      } else {
-        if (!this.mcpClientTransport) {
-          throw new Error(
-            'mcpClientTransport is required when not using per-client mode',
-          );
-        }
-        await this.mcpClientTransport.close();
+    await close(() => this.nostrServerTransport.close());
+    await close(() => this.closeMcpClientTransports());
+    const announcementTransport = this.announcementMcpTransport;
+    if (announcementTransport) {
+      await close(() => announcementTransport.close());
+    }
+
+    this.isRunning = false;
+    if (errors.length > 0) {
+      throw errors[0];
+    }
+    logger.info('NostrMCPGateway stopped successfully');
+  }
+
+  private async closeMcpClientTransports(): Promise<void> {
+    if (this.clientTransportPromises?.size) {
+      await Promise.allSettled(this.clientTransportPromises.values());
+      this.clientTransportPromises.clear();
+    }
+
+    if (this.clientTransports) {
+      const closePromises: Promise<void>[] = [];
+      for (const [clientPubkey, transport] of this.clientTransports.entries()) {
+        closePromises.push(
+          this.closeTransportForEviction(clientPubkey, transport),
+        );
       }
-
-      if (this.announcementMcpTransport) {
-        await this.announcementMcpTransport.close();
+      this.clientTransports.clear();
+      await Promise.all(closePromises);
+    } else {
+      if (!this.mcpClientTransport) {
+        throw new Error(
+          'mcpClientTransport is required when not using per-client mode',
+        );
       }
-
-      this.isRunning = false;
-      logger.info('NostrMCPGateway stopped successfully');
-    } catch (error) {
-      logger.error('Error stopping NostrMCPGateway:', error);
-      throw error;
+      await this.mcpClientTransport.close();
     }
   }
 
