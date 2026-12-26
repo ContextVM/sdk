@@ -65,6 +65,7 @@ export async function spawnMockRelayWithEnv(
   const options: MockRelayStartOptions = {
     port,
     unresponsive: env.UNRESPONSIVE === 'true',
+    restrictUnscopedFilters: env.RESTRICT_UNSCOPED_FILTERS === 'true',
     purgeIntervalSeconds:
       env.PURGE_INTERVAL !== undefined ? Number(env.PURGE_INTERVAL) : undefined,
   };

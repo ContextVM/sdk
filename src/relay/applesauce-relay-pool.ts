@@ -828,10 +828,13 @@ export class ApplesauceRelayPool implements RelayHandler {
 
             await lastValueFrom(
               relay.message$.pipe(
+                // CLOSED is an answer too: a relay that turns the ping's
+                // filter away (some want every filter to name an author or
+                // a `#p`) is alive, and must not get every relay rebuilt.
                 filter(
                   (msg) =>
                     Array.isArray(msg) &&
-                    msg[0] === 'EOSE' &&
+                    (msg[0] === 'EOSE' || msg[0] === 'CLOSED') &&
                     msg[1] === pingId,
                 ),
                 take(1),
@@ -864,7 +867,8 @@ export class ApplesauceRelayPool implements RelayHandler {
 
   /**
    * Probes pool liveness on demand: every connected relay must answer a
-   * PING_FILTER round-trip within {@link timeoutMs}. Any failure triggers a
+   * PING_FILTER round-trip (with EOSE, or with CLOSED when it turns the
+   * filter away) within {@link timeoutMs}. Any failure triggers a
    * rebuild (subscriptions are replayed; in-flight publishes ride the
    * ambiguous-rebuild retry path). Read-only when healthy; safe alongside
    * in-flight calls and the periodic liveness monitor.
