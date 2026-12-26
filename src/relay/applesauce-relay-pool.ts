@@ -17,7 +17,9 @@ import {
   of,
   Subscription,
   catchError,
+  repeat,
   takeUntil,
+  tap,
   timer,
   timeout,
   type Observable,
@@ -207,6 +209,14 @@ export class ApplesauceRelayPool implements RelayHandler {
     }
   }
 
+  /** Bounded exponential backoff before dialling a relay again. */
+  private reconnectDelayMs(tries: number): number {
+    return Math.min(
+      Math.pow(1.5, tries) * this.reconnectBaseDelayMs,
+      this.reconnectMaxDelayMs,
+    );
+  }
+
   private createRelay(url: string): Relay {
     ensureWebSocket();
 
@@ -225,13 +235,7 @@ export class ApplesauceRelayPool implements RelayHandler {
     relay.reconnectTimer = (
       _error: Error | CloseEvent,
       tries = 0,
-    ): Observable<number> => {
-      const delay = Math.min(
-        Math.pow(1.5, tries) * this.reconnectBaseDelayMs,
-        this.reconnectMaxDelayMs,
-      );
-      return timer(delay);
-    };
+    ): Observable<number> => timer(this.reconnectDelayMs(tries));
 
     // Observability for connection state monitoring (tracked for cleanup on rebuild)
     const connectedSub = relay.connected$.subscribe((connected) => {
@@ -576,14 +580,40 @@ export class ApplesauceRelayPool implements RelayHandler {
       NEVER,
     );
 
+    /** Clean closes in a row, per relay, since it last sent anything. */
+    const cleanCloses = new Map<Relay, number>();
+
     const sub = merge(
       ...this.relays.map((relay) =>
         relay
           .subscription(filtersInput, {
-            reconnect: Infinity,
+            // Not a bare `Infinity`: without a delay applesauce retries inside
+            // the socket's error dispatch, before the failed attempt is torn
+            // down. Where `error` precedes `close` (Node), the new REQ then
+            // goes out first and the old attempt's CLOSE, same subscription
+            // id, lands right behind it on the new socket.
+            reconnect: { count: Infinity, delay: 0 },
             resubscribe: Infinity,
           })
           .pipe(
+            // A clean close (a relay restarting with 1001, a proxy recycling
+            // the socket) is no error to applesauce: the subscription just
+            // completes, and nothing above subscribes again. Dial again here,
+            // with the pool's backoff, counted from the last message heard.
+            tap(() => {
+              cleanCloses.set(relay, 0);
+            }),
+            repeat({
+              delay: () => {
+                const closes = cleanCloses.get(relay) ?? 0;
+                cleanCloses.set(relay, closes + 1);
+                logger.debug('Relay closed the connection; subscribing again', {
+                  relayUrl: relay.url,
+                  closes: closes + 1,
+                });
+                return timer(this.reconnectDelayMs(closes));
+              },
+            }),
             // One relay failing (auth-required CLOSED, malformed CLOSED, ...)
             // must not tear down the other relays' subscriptions; it stays down
             // until the next rebuild, as it did when the group emitted ERROR.
