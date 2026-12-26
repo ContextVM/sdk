@@ -37,6 +37,12 @@ export type MockRelayInstance = {
   pause: () => void;
   /** Re-enables WebSocket upgrades after {@link pause}. */
   resume: () => void;
+  /**
+   * Drops every open connection and its subscriptions while staying up: a
+   * client that dials again is accepted at once (a relay or proxy recycling
+   * its sockets).
+   */
+  dropConnections: () => void;
   /** Toggles unresponsive mode (connected but never responds to REQ). */
   setUnresponsive: (unresponsive: boolean) => void;
 };
@@ -338,6 +344,14 @@ export function startMockRelay(
     },
     resume: () => {
       runtime.acceptingWs = true;
+    },
+    dropConnections: () => {
+      for (const instance of state.connections.values()) {
+        instance.terminateSocket();
+        instance.cleanupWithoutClosingSocket();
+      }
+      state.connections.clear();
+      state.subs.clear();
     },
     setUnresponsive: (unresponsive: boolean) => {
       runtime.unresponsive = unresponsive;
