@@ -1530,3 +1530,35 @@ describe('NostrClientTransport instance shape', () => {
     }
   });
 });
+test('disconnects the relay when subscribing fails during startup', async () => {
+  const signer = new PrivateKeySigner('1'.padStart(64, '0'));
+  const subscriptionError = new Error('Relay subscription failed');
+  const calls: string[] = [];
+
+  const transport = new NostrClientTransport({
+    signer,
+    serverPubkey: await signer.getPublicKey(),
+    relayHandler: {
+      getRelayUrls: () => ['ws://127.0.0.1'],
+      async connect() {
+        calls.push('connect');
+      },
+      async subscribe() {
+        calls.push('subscribe');
+        throw subscriptionError;
+      },
+      async disconnect() {
+        calls.push('disconnect');
+      },
+      async publish() {},
+      unsubscribe() {},
+    },
+  });
+
+  try {
+    await expect(transport.start()).rejects.toBe(subscriptionError);
+    expect(calls).toEqual(['connect', 'subscribe', 'disconnect']);
+  } finally {
+    await transport.close();
+  }
+});
