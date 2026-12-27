@@ -8,13 +8,18 @@ import {
 import { type NostrEvent } from 'nostr-tools';
 import { type Logger } from '../../core/utils/logger.js';
 import { type SessionStore, type ClientSession } from './session-store.js';
-import { NOSTR_TAGS } from '../../core/constants.js';
+import { DEFAULT_LRU_SIZE, NOSTR_TAGS } from '../../core/constants.js';
+import { LruCache } from '../../core/utils/lru-cache.js';
 import { type CorrelationStore } from './correlation-store.js';
 import { type SubscriptionStore } from './subscription-store.js';
-import { type AuthorizationPolicy } from './authorization-policy.js';
+import {
+  type AuthorizationDecision,
+  type AuthorizationPolicy,
+} from './authorization-policy.js';
 import { type ServerOpenStreamFactory } from './open-stream-factory.js';
 import { type InboundNotificationDispatcher } from './inbound-notification-dispatcher.js';
 import { type InboundMiddlewareFn } from '../middleware.js';
+import { type EventDedupCache } from '../event-dedup-cache.js';
 import {
   injectAuthPubkey,
   injectClientPubkey,
@@ -50,6 +55,8 @@ export interface ServerInboundCoordinatorDeps {
   authorizationGate?: TransportAuthorizationGate;
   /** Discovery baseline carried on every `-32044` rejection (CEP-75). */
   getAuthorizationRejectionTags?: () => string[][];
+  /** Authoritative dedup cache; only authorized events may claim an ID. */
+  seenEventIds: EventDedupCache;
   openStreamFactory: ServerOpenStreamFactory;
   inboundMiddlewares: InboundMiddlewareFn[];
   injectClientPubkey: boolean;
@@ -87,6 +94,7 @@ export interface ServerInboundCoordinatorDeps {
  */
 export class ServerInboundCoordinator {
   private inboundNotificationDispatcher?: InboundNotificationDispatcher;
+  private readonly deniedEventIds = new LruCache<true>(DEFAULT_LRU_SIZE);
 
   constructor(private deps: ServerInboundCoordinatorDeps) {}
 
@@ -118,6 +126,12 @@ export class ServerInboundCoordinator {
       // CEP-75: never trust a client-supplied identity, whether or not this
       // transport implements authorization.
       stripAuthPubkey(inboundMessage);
+
+      // Already-accepted events must not re-run gate side effects before the
+      // post-authorization dedup claim below.
+      if (this.deps.seenEventIds.has(event.id)) {
+        return;
+      }
 
       // CEP-75: verify any authorization tag and resolve the effective
       // identity before key-based access checks run.
@@ -164,53 +178,39 @@ export class ServerInboundCoordinator {
       }
 
       if (!authDecision.allowed) {
-        // A denied pubkey is a revocation: drop its subscriptions now instead
-        // of letting it keep receiving resource updates until session eviction.
-        this.deps.subscriptionStore.removeForClient(event.pubkey);
-        this.deps.logger.error(
-          `Unauthorized message from ${event.pubkey}, message: ${JSON.stringify(mcpMessage)}. Ignoring.`,
+        this.handleUnauthorizedMessage(
+          event,
+          isEncrypted,
+          mcpMessage,
+          authDecision,
+          wrapKind,
         );
+        return;
+      }
 
-        if (
-          'shouldReplyUnauthorized' in authDecision &&
-          authDecision.shouldReplyUnauthorized &&
-          isJSONRPCRequest(mcpMessage)
-        ) {
-          const errorResponse: JSONRPCErrorResponse = {
-            jsonrpc: '2.0',
-            id: mcpMessage.id,
-            error: {
-              code: -32000,
-              message: 'Unauthorized',
-            },
-          };
-
-          const tags = this.deps.createResponseTags(event.pubkey, event.id);
-          this.deps
-            .sendMcpMessage(
-              errorResponse,
-              event.pubkey,
-              CTXVM_MESSAGES_KIND,
-              tags,
-              isEncrypted,
-              undefined,
-              mirrorRequestWrapKind(
-                isEncrypted,
-                this.deps.giftWrapMode,
-                wrapKind,
-              ),
-            )
-            .catch((err) => {
-              this.deps.logger.error('Failed to send unauthorized response', {
-                error: err instanceof Error ? err.message : String(err),
-                pubkey: event.pubkey,
-                eventId: event.id,
-              });
-              this.deps.onerror?.(
-                new Error(`Failed to send unauthorized response: ${err}`),
-              );
-            });
-        }
+      // Claim after authorization so unauthorized senders cannot fill or flush
+      // the dedup cache; the cache caps per-sender footprint and fails closed at
+      // global capacity.
+      if (this.deps.seenEventIds.has(event.id)) {
+        this.deps.logger.debug('Skipping duplicate inbound event', {
+          eventId: event.id,
+          pubkey: event.pubkey,
+        });
+        return;
+      }
+      if (
+        !this.deps.seenEventIds.add(
+          event.id,
+          event.created_at,
+          event.pubkey,
+        )
+      ) {
+        this.deps.logger.warn('Dropping inbound event: dedup cache rejected it', {
+          eventId: event.id,
+          pubkey: event.pubkey,
+          createdAt: event.created_at,
+          cacheSize: this.deps.seenEventIds.size,
+        });
         return;
       }
 
@@ -443,7 +443,14 @@ export class ServerInboundCoordinator {
 
         const intercepted = this.inboundNotificationDispatcher?.tryIntercept(
           inboundMessage,
-          { event, session, shouldSendAccept, wrapKind, authPubkey },
+          {
+            event,
+            session,
+            shouldSendAccept,
+            isEncrypted,
+            wrapKind,
+            authPubkey,
+          },
           (msg) => dispatch(0, msg),
         );
         if (intercepted) return;
@@ -500,6 +507,12 @@ export class ServerInboundCoordinator {
     if (!isJSONRPCRequest(message)) {
       return;
     }
+    // Claim only deniedEventIds (not seenEventIds): a later fresh authorization
+    // still works, while relay replays of a rejected event do not consume reply
+    // budget or emit repeated errors.
+    if (this.deniedEventIds.has(event.id)) return;
+    this.deniedEventIds.set(event.id, true);
+
     const gate = this.deps.authorizationGate;
     // Replies cost an encrypt and a publish per unauthenticated event; past
     // the budget the request is still rejected, just without a reply.
@@ -539,6 +552,113 @@ export class ServerInboundCoordinator {
           err instanceof Error ? err : new Error(String(err)),
         );
       });
+  }
+
+  /**
+   * Re-authorizes a message reassembled from transport frames before dispatch.
+   * Returns false after applying normal denial handling when rejected.
+   */
+  public async authorizeReassembledMessage(
+    event: NostrEvent,
+    isEncrypted: boolean,
+    message: JSONRPCMessage,
+    wrapKind?: number,
+    authPubkey?: string,
+  ): Promise<boolean> {
+    const authDecision = await this.deps.authorizationPolicy.authorize(
+      authPubkey ?? event.pubkey,
+      message,
+    );
+    if (!authDecision.allowed && this.deps.authorizationGate && !authPubkey) {
+      this.rejectAuthorizationRequired(
+        event,
+        message,
+        'missing',
+        isEncrypted,
+        wrapKind,
+      );
+      return false;
+    }
+    if (!authDecision.allowed) {
+      this.handleUnauthorizedMessage(
+        event,
+        isEncrypted,
+        message,
+        authDecision,
+        wrapKind,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private handleUnauthorizedMessage(
+    event: NostrEvent,
+    isEncrypted: boolean,
+    mcpMessage: JSONRPCMessage,
+    authDecision: AuthorizationDecision,
+    wrapKind?: number,
+  ): void {
+    // Suppress duplicate delivery noise (and repeated signed Unauthorized
+    // replies) with a bounded cache. Only checked on the denial path so a
+    // later allowlist change can still process the same event when allowed.
+    if (this.deniedEventIds.has(event.id)) {
+      this.deps.logger.debug('Skipping duplicate unauthorized event', {
+        eventId: event.id,
+        pubkey: event.pubkey,
+      });
+      return;
+    }
+    this.deniedEventIds.set(event.id, true);
+
+    // A denied pubkey is a revocation: drop its subscriptions now instead
+    // of letting it keep receiving resource updates until session eviction.
+    this.deps.subscriptionStore.removeForClient(event.pubkey);
+    this.deps.logger.error(
+      `Unauthorized message from ${event.pubkey}, message: ${JSON.stringify(mcpMessage)}. Ignoring.`,
+    );
+
+    if (
+      'shouldReplyUnauthorized' in authDecision &&
+      authDecision.shouldReplyUnauthorized &&
+      isJSONRPCRequest(mcpMessage)
+    ) {
+      const errorResponse: JSONRPCErrorResponse = {
+        jsonrpc: '2.0',
+        id: mcpMessage.id,
+        error: {
+          code: -32000,
+          message: 'Unauthorized',
+        },
+      };
+
+      const tags = this.deps.createResponseTags(event.pubkey, event.id);
+      this.deps
+        .sendMcpMessage(
+          errorResponse,
+          event.pubkey,
+          CTXVM_MESSAGES_KIND,
+          tags,
+          isEncrypted,
+          undefined,
+          mirrorRequestWrapKind(
+            isEncrypted,
+            this.deps.giftWrapMode,
+            wrapKind,
+          ),
+        )
+        .catch((err) => {
+          this.deps.logger.error('Failed to send unauthorized response', {
+            error: err instanceof Error ? err.message : String(err),
+            pubkey: event.pubkey,
+            eventId: event.id,
+          });
+          this.deps.onerror?.(
+            new Error(`Failed to send unauthorized response: ${err}`),
+          );
+        });
+    }
+
   }
 
   /**

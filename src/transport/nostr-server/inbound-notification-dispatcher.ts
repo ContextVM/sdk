@@ -52,6 +52,13 @@ export interface InboundNotificationDispatcherDeps {
     clientPubkey: string,
     notification: JSONRPCMessage,
   ) => void;
+  authorizeReassembledMessage: (
+    event: NostrEvent,
+    isEncrypted: boolean,
+    message: JSONRPCMessage,
+    wrapKind?: number,
+    authPubkey?: string,
+  ) => Promise<boolean>;
   cleanupDroppedRequest: (message: JSONRPCMessage) => void;
   shouldInjectRequestEventId: boolean;
   injectClientPubkey: boolean;
@@ -75,13 +82,21 @@ export class InboundNotificationDispatcher {
       event: NostrEvent;
       session: ClientSession;
       shouldSendAccept: boolean;
+      isEncrypted: boolean;
       wrapKind?: number;
       /** CEP-75 identity of the frame's transport key, if any. */
       authPubkey?: string;
     },
     dispatch: (msg: JSONRPCMessage) => Promise<boolean>,
   ): boolean {
-    const { event, session, shouldSendAccept, wrapKind, authPubkey } = ctx;
+    const {
+      event,
+      session,
+      shouldSendAccept,
+      isEncrypted,
+      wrapKind,
+      authPubkey,
+    } = ctx;
 
     if (
       inboundMessage.method === 'notifications/progress' &&
@@ -247,6 +262,16 @@ export class InboundNotificationDispatcher {
 
           // The reassembled payload is client-controlled like any message.
           stripAuthPubkey(synthetic);
+
+          const authorized = await this.deps.authorizeReassembledMessage(
+            event,
+            isEncrypted,
+            synthetic,
+            wrapKind,
+            authPubkey,
+          );
+          if (!authorized) return;
+
 
           if (isJSONRPCRequest(synthetic)) {
             this.deps.handleIncomingRequest(

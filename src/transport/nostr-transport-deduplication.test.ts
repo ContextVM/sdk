@@ -26,15 +26,16 @@ let decryptCallCount = 0;
  * client tests where the inner event must come from the server keypair).
  */
 function createValidInnerEvent(
-  serverPubkey: string,
+  recipientPubkey: string,
   signerSk?: Uint8Array,
+  createdAt = Math.floor(Date.now() / 1000),
 ): NostrEvent {
   const sk = signerSk ?? generateSecretKey();
   return finalizeEvent(
     {
       kind: 25910,
-      created_at: 1,
-      tags: [['p', serverPubkey]],
+      created_at: createdAt,
+      tags: [['p', recipientPubkey]],
       content: JSON.stringify({
         jsonrpc: '2.0',
         method: 'notifications/test',
@@ -85,6 +86,9 @@ describe('gift-wrap pre-decrypt deduplication', () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const clientPriv = '1'.repeat(64);
+    const clientPubkey = getPublicKey(
+      Uint8Array.from(Buffer.from(clientPriv, 'hex')),
+    );
 
     const transport = new NostrClientTransport({
       signer: new PrivateKeySigner(clientPriv),
@@ -93,8 +97,8 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       encryptionMode: EncryptionMode.REQUIRED,
     });
 
-    // Sign the inner event with the server's key so pubkey matches.
-    const innerEvent = createValidInnerEvent(serverPubkey, serverSk);
+    // Sign the inner event with the server's key and address it to the client.
+    const innerEvent = createValidInnerEvent(clientPubkey, serverSk);
     installDeterministicDecrypt(
       transport as unknown as {
         signer: {
@@ -115,7 +119,7 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       kind: GIFT_WRAP_KIND,
       pubkey: 'f'.repeat(64),
       created_at: 1,
-      tags: [['p', serverPubkey]],
+      tags: [['p', clientPubkey]],
       content: 'ciphertext',
       sig: 'f'.repeat(128),
     };
@@ -134,6 +138,9 @@ describe('gift-wrap pre-decrypt deduplication', () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const clientPriv = '1'.repeat(64);
+    const clientPubkey = getPublicKey(
+      Uint8Array.from(Buffer.from(clientPriv, 'hex')),
+    );
 
     const transport = new NostrClientTransport({
       signer: new PrivateKeySigner(clientPriv),
@@ -142,8 +149,8 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       encryptionMode: EncryptionMode.REQUIRED,
     });
 
-    // Sign the inner event with the server's key so pubkey matches.
-    const innerEvent = createValidInnerEvent(serverPubkey, serverSk);
+    // Sign the inner event with the server's key and address it to the client.
+    const innerEvent = createValidInnerEvent(clientPubkey, serverSk);
     installDeterministicDecrypt(
       transport as unknown as {
         signer: {
@@ -164,7 +171,7 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       kind: EPHEMERAL_GIFT_WRAP_KIND,
       pubkey: 'f'.repeat(64),
       created_at: 1,
-      tags: [['p', serverPubkey]],
+      tags: [['p', clientPubkey]],
       content: 'ciphertext',
       sig: 'f'.repeat(128),
     };
@@ -195,7 +202,7 @@ describe('gift-wrap pre-decrypt deduplication', () => {
     const plainEvent = finalizeEvent(
       {
         kind: 25910,
-        created_at: 1,
+        created_at: Math.floor(Date.now() / 1000),
         tags: [
           ['p', getPublicKey(Uint8Array.from(Buffer.from(clientPriv, 'hex')))],
         ],
@@ -232,7 +239,7 @@ describe('gift-wrap pre-decrypt deduplication', () => {
     const plainEvent = finalizeEvent(
       {
         kind: 25910,
-        created_at: 1,
+        created_at: Math.floor(Date.now() / 1000),
         tags: [
           ['p', getPublicKey(Uint8Array.from(Buffer.from(clientPriv, 'hex')))],
         ],
@@ -266,6 +273,9 @@ describe('gift-wrap pre-decrypt deduplication', () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const clientPriv = '1'.repeat(64);
+    const clientPubkey = getPublicKey(
+      Uint8Array.from(Buffer.from(clientPriv, 'hex')),
+    );
 
     const transport = new NostrClientTransport({
       signer: new PrivateKeySigner(clientPriv),
@@ -274,8 +284,8 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       encryptionMode: EncryptionMode.REQUIRED,
     });
 
-    // Sign the inner event with the server's key so pubkey matches.
-    const innerEvent = createValidInnerEvent(serverPubkey, serverSk);
+    // Sign the inner event with the server's key and address it to the client.
+    const innerEvent = createValidInnerEvent(clientPubkey, serverSk);
     installDeterministicDecrypt(
       transport as unknown as {
         signer: {
@@ -298,7 +308,7 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       kind: GIFT_WRAP_KIND,
       pubkey: 'a'.repeat(64),
       created_at: 1,
-      tags: [['p', serverPubkey]],
+      tags: [['p', clientPubkey]],
       content: 'ciphertext-1',
       sig: '0'.repeat(128),
     };
@@ -307,7 +317,7 @@ describe('gift-wrap pre-decrypt deduplication', () => {
       kind: GIFT_WRAP_KIND,
       pubkey: 'b'.repeat(64),
       created_at: 1,
-      tags: [['p', serverPubkey]],
+      tags: [['p', clientPubkey]],
       content: 'ciphertext-2',
       sig: '0'.repeat(128),
     };
@@ -439,6 +449,10 @@ function asFreshRelayObject(event: NostrEvent): NostrEvent {
   return JSON.parse(JSON.stringify(event)) as NostrEvent;
 }
 
+function backdateTransportStart(transport: object, startedAt: number): void {
+  (transport as unknown as { startedAt: number }).startedAt = startedAt;
+}
+
 describe('age-bounded transport deduplication (issue #125)', () => {
   test('server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction', async () => {
     const serverPriv = '3'.repeat(64);
@@ -452,7 +466,9 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       encryptionMode: EncryptionMode.REQUIRED,
     });
 
-    const baseTime = 1_700_000_000;
+    const now = Math.floor(Date.now() / 1000);
+    const baseTime = now - 1000;
+    backdateTransportStart(transport, baseTime - 100);
     const earliestInner = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
@@ -462,7 +478,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     const latestInner = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
-      baseTime + RESUBSCRIBE_SINCE_GUARD_SECONDS,
+      baseTime + 900,
       'latest',
     );
 
@@ -523,8 +539,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       seenOuter.set(`gw-burst-${i}`, true);
     }
     for (let i = 0; i < 25_000; i++) {
-      const ts =
-        baseTime + Math.floor((i * RESUBSCRIBE_SINCE_GUARD_SECONDS) / 25_000);
+      const ts = baseTime + Math.floor((i * 900) / 25_000);
       seenInner.add(`inner-burst-${i}`, ts);
     }
 
@@ -550,7 +565,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     expect(received).toHaveLength(2);
   });
 
-  test('server & client: quiet-period wall-clock advance (>2 hours) does not expire retained events', async () => {
+  test('server & client: stale events (>30 minutes old) are rejected and not cached', async () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const clientPriv = '4'.repeat(64);
@@ -575,10 +590,6 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     serverTransport.onmessage = (msg) => serverReceived.push(msg);
     clientTransport.onmessage = (msg) => clientReceived.push(msg);
 
-    // Event created 3 hours behind wall-clock Date.now() (>2 hours past the
-    // 30-minute guard window). If retention were keyed to Date.now(), it would
-    // already be expired; keyed to newestVerifiedCreatedAt, it stays retained
-    // across arbitrary wall-clock silence without mutating global Date.now().
     const threeHoursAgo = Math.floor(Date.now() / 1000) - 3 * 60 * 60;
     const clientSk = Uint8Array.from(Buffer.from(clientPriv, 'hex'));
     const toServer = createSignedNotificationEvent(
@@ -594,17 +605,20 @@ describe('age-bounded transport deduplication (issue #125)', () => {
 
     await serverTransport['processIncomingEvent'](asFreshRelayObject(toServer));
     await clientTransport['processIncomingEvent'](asFreshRelayObject(toClient));
-    expect(serverReceived).toHaveLength(1);
-    expect(clientReceived).toHaveLength(1);
+    expect(serverReceived).toHaveLength(0);
+    expect(clientReceived).toHaveLength(0);
 
-    // Replaying while wall clock is 3 hours ahead of created_at must still dedup.
-    await serverTransport['processIncomingEvent'](asFreshRelayObject(toServer));
-    await clientTransport['processIncomingEvent'](asFreshRelayObject(toClient));
-    expect(serverReceived).toHaveLength(1);
-    expect(clientReceived).toHaveLength(1);
+    const serverDedup = (
+      serverTransport as unknown as { seenEventIds: EventDedupCache }
+    ).seenEventIds;
+    const clientDedup = (
+      clientTransport as unknown as { seenEventIds: EventDedupCache }
+    ).seenEventIds;
+    expect(serverDedup.size).toBe(0);
+    expect(clientDedup.size).toBe(0);
   });
 
-  test('server: watermark advance evicts entries older than RESUBSCRIBE_SINCE_GUARD_SECONDS', async () => {
+  test('server: configured freshness window also extends dedup retention', async () => {
     const serverPriv = '5'.repeat(64);
     const serverPubkey = getPublicKey(
       Uint8Array.from(Buffer.from(serverPriv, 'hex')),
@@ -614,22 +628,24 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       signer: new PrivateKeySigner(serverPriv),
       relayHandler: makeNoopRelayHandler(),
       encryptionMode: EncryptionMode.DISABLED,
+      eventFreshness: { maxAgeSeconds: 3600 },
     });
 
     const received: unknown[] = [];
     transport.onmessage = (msg) => received.push(msg);
 
-    const t0 = 1_700_000_000;
-    const oldEvent = createSignedNotificationEvent(
+    const now = Math.floor(Date.now() / 1000);
+    backdateTransportStart(transport, now - 5000);
+    const olderEvent = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
-      t0,
-      'old',
+      now - 2000,
+      'older',
     );
     const newerEvent = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
-      t0 + RESUBSCRIBE_SINCE_GUARD_SECONDS + 1,
+      now - 1000,
       'newer',
     );
 
@@ -637,15 +653,18 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       transport as unknown as { seenEventIds: EventDedupCache }
     ).seenEventIds;
 
-    await transport['processIncomingEvent'](asFreshRelayObject(oldEvent));
+    await transport['processIncomingEvent'](asFreshRelayObject(olderEvent));
     expect(seenInner.size).toBe(1);
-    expect(seenInner.has(oldEvent.id)).toBe(true);
+    expect(seenInner.has(olderEvent.id)).toBe(true);
+    expect(received).toHaveLength(1);
 
-    // Advancing newestVerifiedCreatedAt past oldEvent.created_at + 1800 prunes oldEvent.
     await transport['processIncomingEvent'](asFreshRelayObject(newerEvent));
-    expect(seenInner.size).toBe(1);
-    expect(seenInner.has(oldEvent.id)).toBe(false);
+    expect(seenInner.size).toBe(2);
+    expect(seenInner.has(olderEvent.id)).toBe(true);
     expect(seenInner.has(newerEvent.id)).toBe(true);
+    expect(received).toHaveLength(2);
+
+    await transport['processIncomingEvent'](asFreshRelayObject(olderEvent));
     expect(received).toHaveLength(2);
   });
 
@@ -661,17 +680,18 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       encryptionMode: EncryptionMode.REQUIRED,
     });
 
-    const t0 = 1_700_000_000;
+    const t0 = Math.floor(Date.now() / 1000);
+    backdateTransportStart(transport, t0 - 1000);
     const freshInner = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
-      t0,
+      t0 - 200,
       'fresh-inner',
     );
     const followUpInner = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
-      t0 + 100,
+      t0 - 100,
       'follow-up',
     );
 
@@ -714,7 +734,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       sig: 'c'.repeat(128),
     });
 
-    // Follow-up gift wrap has a far-future outer timestamp, but inner event is t0 + 100.
+    // Follow-up gift wrap has a far-future outer timestamp, but its inner event is fresh.
     await transport['processIncomingEvent']({
       id: 'gw-future-outer-2',
       kind: GIFT_WRAP_KIND,
@@ -728,7 +748,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     const seenInner = (
       transport as unknown as { seenEventIds: EventDedupCache }
     ).seenEventIds;
-    expect(seenInner.newestCreatedAt).toBe(t0 + 100);
+    expect(seenInner.newestCreatedAt).toBe(t0 - 100);
     expect(seenInner.has(freshInner.id)).toBe(true);
 
     // Replaying freshInner in a new outer envelope must still be deduplicated.
@@ -745,7 +765,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     expect(received).toHaveLength(2);
   });
 
-  test('server & client: skewed-clock events (>30 minutes behind watermark) are still accepted', async () => {
+  test('server & client: stale and far-future events are rejected', async () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const clientPriv = '7'.repeat(64);
@@ -769,43 +789,50 @@ describe('age-bounded transport deduplication (issue #125)', () => {
     serverTransport.onmessage = (msg) => serverReceived.push(msg);
     clientTransport.onmessage = (msg) => clientReceived.push(msg);
 
-    const tNow = 1_700_010_000;
-    const skewedTime = tNow - RESUBSCRIBE_SINCE_GUARD_SECONDS - 600;
+    const tNow = Math.floor(Date.now() / 1000);
+    const staleTime = tNow - RESUBSCRIBE_SINCE_GUARD_SECONDS - 600;
+    const futureTime = tNow + 3600;
 
-    await serverTransport['processIncomingEvent'](
-      asFreshRelayObject(
-        createSignedNotificationEvent(serverPubkey, clientSk, tNow, 'now'),
-      ),
-    );
-    await serverTransport['processIncomingEvent'](
-      asFreshRelayObject(
-        createSignedNotificationEvent(
-          serverPubkey,
-          clientSk,
-          skewedTime,
-          'skewed',
-        ),
-      ),
-    );
-
-    await clientTransport['processIncomingEvent'](
-      asFreshRelayObject(
-        createSignedNotificationEvent(clientPubkey, serverSk, tNow, 'now'),
-      ),
-    );
-    await clientTransport['processIncomingEvent'](
-      asFreshRelayObject(
-        createSignedNotificationEvent(
-          clientPubkey,
-          serverSk,
-          skewedTime,
-          'skewed',
-        ),
-      ),
-    );
-
-    expect(serverReceived).toHaveLength(2);
-    expect(clientReceived).toHaveLength(2);
+    const cases: Array<{
+      recipient: string;
+      signer: Uint8Array;
+      transport: {
+        processIncomingEvent(event: NostrEvent): Promise<void>;
+      };
+      received: unknown[];
+    }> = [
+      {
+        recipient: serverPubkey,
+        signer: clientSk,
+        transport: serverTransport as unknown as {
+          processIncomingEvent(event: NostrEvent): Promise<void>;
+        },
+        received: serverReceived,
+      },
+      {
+        recipient: clientPubkey,
+        signer: serverSk,
+        transport: clientTransport as unknown as {
+          processIncomingEvent(event: NostrEvent): Promise<void>;
+        },
+        received: clientReceived,
+      },
+    ];
+    for (const entry of cases) {
+      for (const createdAt of [tNow, staleTime, futureTime]) {
+        await entry.transport.processIncomingEvent(
+          asFreshRelayObject(
+            createSignedNotificationEvent(
+              entry.recipient,
+              entry.signer,
+              createdAt,
+              String(createdAt),
+            ),
+          ),
+        );
+      }
+      expect(entry.received).toHaveLength(1);
+    }
   });
 
   test('server & client: invalid-signature events neither advance watermark nor enter dedup cache', async () => {
@@ -827,7 +854,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
       encryptionMode: EncryptionMode.OPTIONAL,
     });
 
-    const t0 = 1_700_000_000;
+    const t0 = Math.floor(Date.now() / 1000) - 10;
     const validServerEvent = createSignedNotificationEvent(
       serverPubkey,
       clientSk,
@@ -930,7 +957,7 @@ describe('age-bounded transport deduplication (issue #125)', () => {
 });
 
 describe('future-dated events cannot disable deduplication', () => {
-  test('server: a valid future-dated event keeps earlier IDs remembered and replays suppressed', async () => {
+  test('server: a far-future event is rejected and does not disable deduplication', async () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const clientSk = generateSecretKey();
@@ -953,13 +980,13 @@ describe('future-dated events cannot disable deduplication', () => {
 
     await transport['processIncomingEvent'](asFreshRelayObject(real));
     await transport['processIncomingEvent'](asFreshRelayObject(future));
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(1);
 
     // The relay still replays inside the real 30-minute window: every copy of
-    // `real` must stay suppressed after the future-dated event.
+    // `real` must stay suppressed after the rejected future-dated event.
     for (let i = 0; i < 5; i++) {
       await transport['processIncomingEvent'](asFreshRelayObject(real));
     }
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(1);
   });
 });

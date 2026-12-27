@@ -17,6 +17,10 @@ import {
 import { LruCache } from '../core/utils/lru-cache.js';
 import { EventDedupCache } from './event-dedup-cache.js';
 import {
+  type EventFreshness,
+  resolveEventFreshness,
+} from './inbound-event-validation.js';
+import {
   BaseNostrTransport,
   BaseNostrTransportOptions,
 } from './base-nostr-transport.js';
@@ -171,6 +175,8 @@ export class NostrClientTransport
 
   /** The server's public key for message targeting */
   private readonly serverPubkey: string;
+  private clientPubkey?: string;
+  private startedAt = Math.floor(Date.now() / 1000);
   /** Manages request/response correlation for pending requests */
   private readonly correlationStore: ClientCorrelationStore;
   /** Handles stateless mode emulation for public servers */
@@ -212,10 +218,11 @@ export class NostrClientTransport
   private readonly seenOuterEventIds = new LruCache<true>(DEFAULT_LRU_SIZE);
 
   /**
-   * Tier 2: Authoritative age-bounded dedup for verified inner and unencrypted events.
-   * Retention matches the 30-minute relay reconnect replay window.
+   * Tier 2: Authoritative age-bounded dedup for verified inner and unencrypted
+   * events. Retention matches the freshness window.
    */
-  private readonly seenEventIds = new EventDedupCache();
+  private readonly seenEventIds: EventDedupCache;
+  private readonly freshness: EventFreshness;
 
   /**
    * Creates a new NostrClientTransport instance.
@@ -237,6 +244,8 @@ export class NostrClientTransport
     this.fallbackOperationalRelayUrls =
       options.fallbackOperationalRelayUrls ?? [];
     this.isStateless = options.isStateless ?? false;
+    this.freshness = resolveEventFreshness(options.eventFreshness);
+    this.seenEventIds = new EventDedupCache(this.freshness.maxAgeSeconds);
     this.correlationStore = new ClientCorrelationStore({
       maxPendingRequests: DEFAULT_LRU_SIZE,
       onRequestEvicted: (eventId) => {
@@ -299,6 +308,9 @@ export class NostrClientTransport
       seenOuterEventIds: this.seenOuterEventIds,
       seenEventIds: this.seenEventIds,
       serverPubkey: this.serverPubkey,
+      getClientPubkey: () => this.getClientPubkey(),
+      getStartedAt: () => this.startedAt,
+      freshness: this.freshness,
       giftWrapMode: this.giftWrapMode,
       logger: this.logger,
       onerror: (error) => this.onerror?.(error),
@@ -384,6 +396,8 @@ export class NostrClientTransport
         this.connect(),
         this.getPublicKey(),
       ]);
+      this.clientPubkey = pubkey;
+      this.startedAt = Math.floor(Date.now() / 1000);
       this.logger.info('Client pubkey:', pubkey);
       const filters = this.createSubscriptionFilters(pubkey);
 
@@ -644,6 +658,13 @@ export class NostrClientTransport
    */
   private async processIncomingEvent(event: NostrEvent): Promise<void> {
     await this.inboundCoordinator.processIncomingEvent(event);
+  }
+
+  private async getClientPubkey(): Promise<string> {
+    if (!this.clientPubkey) {
+      this.clientPubkey = await this.getPublicKey();
+    }
+    return this.clientPubkey;
   }
 
   /**

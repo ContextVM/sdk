@@ -9,18 +9,24 @@ import { RESUBSCRIBE_SINCE_GUARD_SECONDS } from '../core/constants.js';
  * will still replay on reconnect. The mark never rises above the local clock,
  * so a future-dated event cannot prune live IDs or disable deduplication.
  * Entries with `createdAt < newest - maxAgeSeconds` are pruned amortized O(1)
- * per event via timestamp-indexed buckets ordered by a min-heap.
- *
- * shortcut: retention matches the newest event seen on the busiest relay; a
- * relay that was offline for longer than the window replays further back, so
- * raise maxAgeSeconds if that matters.
+ * per event via timestamp-indexed buckets ordered by a min-heap. At
+ * `maxEntries` the cache fails closed: new IDs are rejected instead of evicting
+ * retained live IDs. Senders can also be limited to their own footprint so
+ * one sender cannot fill the shared cache and lock out everyone else; over
+ * that per-sender cap only that sender's oldest IDs are evicted.
  */
 export class EventDedupCache {
   private static readonly DEFAULT_MAX_ENTRIES = 100_000;
+  private static readonly DEFAULT_MAX_ENTRIES_PER_SENDER = 5_000;
 
   private readonly maxAgeSeconds: number;
   private readonly maxEntries: number;
-  private readonly seenIds = new Set<string>();
+  private readonly maxEntriesPerSender: number;
+  private readonly seenIds = new Map<
+    string,
+    { senderKey: string | undefined; createdAt: number }
+  >();
+  private readonly senderIds = new Map<string, Set<string>>();
   private readonly buckets = new Map<number, Set<string>>();
   private readonly bucketHeap: number[] = [];
   private newestVerifiedCreatedAt: number | undefined;
@@ -31,11 +37,15 @@ export class EventDedupCache {
    * @param maxAgeSeconds - Maximum age in seconds behind the newest verified
    *   `created_at` to retain event IDs. Defaults to {@link RESUBSCRIBE_SINCE_GUARD_SECONDS}.
    * @param maxEntries - Hard upper bound on retained event IDs as a DoS backstop.
-   *   Defaults to `100_000`.
+   *   New IDs are rejected at capacity. Defaults to `100_000`.
+   * @param maxEntriesPerSender - Upper bound on retained event IDs per sender
+   *   when a sender key is provided to {@link add}; exceeding it evicts only
+   *   that sender's oldest IDs. Defaults to `5_000`.
    */
   constructor(
     maxAgeSeconds: number = RESUBSCRIBE_SINCE_GUARD_SECONDS,
     maxEntries: number = EventDedupCache.DEFAULT_MAX_ENTRIES,
+    maxEntriesPerSender: number = EventDedupCache.DEFAULT_MAX_ENTRIES_PER_SENDER,
   ) {
     if (!Number.isFinite(maxAgeSeconds) || maxAgeSeconds < 0) {
       throw new RangeError(
@@ -47,8 +57,14 @@ export class EventDedupCache {
         `maxEntries must be a positive finite integer, received ${maxEntries}`,
       );
     }
+    if (!Number.isInteger(maxEntriesPerSender) || maxEntriesPerSender < 1) {
+      throw new RangeError(
+        `maxEntriesPerSender must be a positive finite integer, received ${maxEntriesPerSender}`,
+      );
+    }
     this.maxAgeSeconds = maxAgeSeconds;
     this.maxEntries = maxEntries;
+    this.maxEntriesPerSender = maxEntriesPerSender;
   }
 
   /**
@@ -67,16 +83,19 @@ export class EventDedupCache {
    * rule as the relay pool's resume watermark), and prunes entries older than
    * `newestVerifiedCreatedAt - maxAgeSeconds`.
    *
-   * Never rejects an event by age; an event older than the current retention
-   * window is simply not stored after admission because it already falls
-   * outside the relay replay horizon.
-   *
    * @param eventId - Verified Nostr event ID to record.
    * @param createdAt - Verified event `created_at` timestamp in Unix seconds.
+   * @param senderKey - Optional sender identity for per-sender footprint accounting.
+   * @returns True when the ID is retained; false for duplicates, invalid or
+   *   already-expired timestamps, or when the global cache is at capacity.
    */
-  public add(eventId: string, createdAt: number): void {
+  public add(
+    eventId: string,
+    createdAt: number,
+    senderKey?: string,
+  ): boolean {
     if (!Number.isFinite(createdAt) || this.seenIds.has(eventId)) {
-      return;
+      return false;
     }
 
     // A future-dated event must not move the mark: it would prune every live
@@ -94,15 +113,35 @@ export class EventDedupCache {
     this.pruneExpired(cutoff);
 
     if (createdAt < cutoff) {
-      return;
+      return false;
     }
 
-    // Enforce the DoS backstop hard cap by evicting the oldest retained IDs.
-    while (this.seenIds.size >= this.maxEntries && this.bucketHeap.length > 0) {
-      this.evictOldest();
+    // Bound per-sender footprint without throttling the sender's live traffic:
+    // only its own oldest IDs are evicted, never another sender's.
+    const senderIds =
+      senderKey !== undefined ? this.senderIds.get(senderKey) : undefined;
+    if (
+      senderKey !== undefined &&
+      senderIds !== undefined &&
+      senderIds.size >= this.maxEntriesPerSender
+    ) {
+      const oldestId = senderIds.values().next().value;
+      if (oldestId !== undefined) {
+        this.remove(oldestId);
+      }
     }
 
-    this.seenIds.add(eventId);
+    // Fail closed at the DoS backstop: never evict live IDs within the window.
+    if (this.seenIds.size >= this.maxEntries) {
+      return false;
+    }
+
+    this.seenIds.set(eventId, { senderKey, createdAt });
+    if (senderKey !== undefined) {
+      const ids = this.senderIds.get(senderKey) ?? new Set<string>();
+      ids.add(eventId);
+      this.senderIds.set(senderKey, ids);
+    }
     let bucket = this.buckets.get(createdAt);
     if (bucket === undefined) {
       bucket = new Set<string>();
@@ -110,6 +149,7 @@ export class EventDedupCache {
       this.pushBucketTimestamp(createdAt);
     }
     bucket.add(eventId);
+    return true;
   }
 
   /**
@@ -117,6 +157,7 @@ export class EventDedupCache {
    */
   public clear(): void {
     this.seenIds.clear();
+    this.senderIds.clear();
     this.buckets.clear();
     this.bucketHeap.length = 0;
     this.newestVerifiedCreatedAt = undefined;
@@ -137,24 +178,19 @@ export class EventDedupCache {
     return this.newestVerifiedCreatedAt;
   }
 
-  private evictOldest(): void {
-    const minTimestamp = this.bucketHeap[0];
-    const bucket = this.buckets.get(minTimestamp);
-    if (bucket === undefined || bucket.size === 0) {
-      this.buckets.delete(minTimestamp);
-      this.popBucketTimestamp();
+  private remove(id: string): void {
+    const entry = this.seenIds.get(id);
+    if (!entry) {
       return;
     }
-
-    const oldestId = bucket.values().next().value;
-    if (oldestId !== undefined) {
-      bucket.delete(oldestId);
-      this.seenIds.delete(oldestId);
-    }
-
-    if (bucket.size === 0) {
-      this.buckets.delete(minTimestamp);
-      this.popBucketTimestamp();
+    this.seenIds.delete(id);
+    this.buckets.get(entry.createdAt)?.delete(id);
+    if (entry.senderKey !== undefined) {
+      const ids = this.senderIds.get(entry.senderKey);
+      ids?.delete(id);
+      if (ids?.size === 0) {
+        this.senderIds.delete(entry.senderKey);
+      }
     }
   }
 
@@ -165,7 +201,7 @@ export class EventDedupCache {
       this.buckets.delete(expiredTimestamp);
       if (expiredIds !== undefined) {
         for (const id of expiredIds) {
-          this.seenIds.delete(id);
+          this.remove(id);
         }
       }
     }

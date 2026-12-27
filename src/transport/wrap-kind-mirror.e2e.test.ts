@@ -50,7 +50,7 @@ describe.serial('server wrap-kind mirroring (OPTIONAL, divergence config)', () =
       {
         kind: CTXVM_MESSAGES_KIND,
         content: JSON.stringify(request),
-        tags: [],
+        tags: [['p', serverPubkey]],
         created_at: Math.floor(Date.now() / 1000),
       },
       clientSecretKey,
