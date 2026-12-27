@@ -235,6 +235,95 @@ describe.serial('CEP-75 transport key authorization', () => {
     expect(result.isError).not.toBe(true);
   }, 20000);
 
+  test('an oversized request passes an identity allowlist after reassembly', async () => {
+    const identityKey = bytesToHex(generateSecretKey());
+    const identityPubkey = getPublicKey(hexToBytes(identityKey));
+    const ctx = await setup({
+      identityKey,
+      server: {
+        allowedPublicKeys: [identityPubkey],
+        authorization: { mode: 'required' },
+      },
+      authorization: {},
+      client: { oversizedTransfer: { enabled: true, thresholdBytes: 512 } },
+    });
+
+    await ctx.client.connect(ctx.clientTransport);
+    const result = await ctx.client.callTool(
+      { name: 'whoami', arguments: { pad: 'x'.repeat(4_000) } },
+      undefined,
+      { onprogress: () => {} },
+    );
+
+    expect(result.isError).not.toBe(true);
+    expect(result.content).toEqual([
+      { type: 'text', text: identityPubkey },
+    ]);
+    expect(ctx.seen).toEqual([
+      { clientPubkey: ctx.transportPubkey, authPubkey: identityPubkey },
+    ]);
+    expect(ctx.identitySigner.signCalls).toBe(1);
+  }, 20000);
+
+  test('an allowlisted direct-identity client works on a required server without CEP-75', async () => {
+    const identityKey = bytesToHex(generateSecretKey());
+    const identityPubkey = getPublicKey(hexToBytes(identityKey));
+    const ctx = await setup({
+      identityKey,
+      server: {
+        allowedPublicKeys: [identityPubkey],
+        authorization: { mode: 'required' },
+      },
+      client: { signer: new PrivateKeySigner(identityKey) },
+    });
+
+    await ctx.client.connect(ctx.clientTransport);
+    const result = await ctx.client.callTool({ name: 'whoami' });
+
+    expect(result.content).toEqual([
+      { type: 'text', text: identityPubkey },
+    ]);
+    expect(ctx.identitySigner.signCalls).toBe(0);
+    expect(ctx.clientTransport.hasAuthorization()).toBe(false);
+    expect(ctx.seen).toEqual([
+      { clientPubkey: identityPubkey, authPubkey: identityPubkey },
+    ]);
+  }, 15000);
+
+  test('an oversized request sends no frames when pre-fragmented authorization is declined', async () => {
+    const ctx = await setup({
+      server: { authorization: { mode: 'required' } },
+      authorization: { decline: true },
+      client: {
+        isStateless: true,
+        oversizedTransfer: { enabled: true, thresholdBytes: 512 },
+      },
+    });
+
+    await ctx.client.connect(ctx.clientTransport);
+    expect(ctx.identitySigner.signCalls).toBe(0);
+
+    const error = await ctx.client
+      .callTool(
+        { name: 'whoami', arguments: { pad: 'x'.repeat(4_000) } },
+        undefined,
+        { onprogress: () => {} },
+      )
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+
+    expect(error).toBeDefined();
+    expect(String((error as Error)?.message ?? error)).toContain(
+      'CEP-75 authorization required before starting an oversized request',
+    );
+    expect(ctx.identitySigner.signCalls).toBe(1);
+    expect(ctx.clientTransport.hasAuthorization()).toBe(false);
+    expect(ctx.seen).toHaveLength(0);
+    expect(ctx.serverTransport.getAuthorizedIdentity(ctx.transportPubkey)).toBeUndefined();
+  }, 15000);
+
   test('a proactive client authorizes before its first request', async () => {
     const ctx = await setup({
       server: { authorization: { mode: 'required' } },

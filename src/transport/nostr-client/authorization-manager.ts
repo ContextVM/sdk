@@ -249,6 +249,7 @@ export class ClientAuthorizationManager {
       return false;
     }
     if (this.now() - createdAt > AUTHORIZATION_FRESHNESS_WINDOW_SECONDS) {
+      this.failedUntil = this.now() + SIGNER_FAILURE_COOLDOWN_SECONDS;
       logger.warn('Authorization took too long to approve; not presenting it');
       return false;
     }

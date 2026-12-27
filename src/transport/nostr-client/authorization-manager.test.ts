@@ -7,6 +7,7 @@ import {
   type NostrEvent,
 } from 'nostr-tools';
 import { parseAuthorizationTag } from '../../core/authorization/authorization-event.js';
+import { AUTHORIZATION_FRESHNESS_WINDOW_SECONDS } from '../../core/authorization/constants.js';
 import { EncryptionMode, type NostrSigner } from '../../core/interfaces.js';
 import { createLogger } from '../../core/utils/logger.js';
 import {
@@ -129,6 +130,40 @@ describe('ClientAuthorizationManager', () => {
     expect(manager.shouldRenew()).toBe(false);
     clock.now += 1;
     expect(manager.shouldRenew()).toBe(true);
+  });
+
+  test('discards an approval that exceeded the freshness window without presenting it', async () => {
+    const signer = new TestSigner();
+    const clock = { now: 1_765_300_000 };
+    let presentedCount = 0;
+    const slowSigner: NostrSigner = {
+      getPublicKey: () => signer.getPublicKey(),
+      signEvent: async (template) => {
+        clock.now += AUTHORIZATION_FRESHNESS_WINDOW_SECONDS + 1;
+        return signer.signEvent(template);
+      },
+    };
+    const manager = new ClientAuthorizationManager({
+      options: { signer: slowSigner },
+      serverPubkey,
+      encryptionMode: EncryptionMode.OPTIONAL,
+      getTransportPubkey: async () => transportPubkey,
+      getServerName: () => undefined,
+      getServerMaxLifetime: () => undefined,
+      presentTag: async () => {
+        presentedCount += 1;
+        return true;
+      },
+      logger: createLogger('test', { level: 'silent' }),
+      now: () => clock.now,
+    });
+
+    expect(await manager.ensureAuthorized()).toBe(false);
+    expect(presentedCount).toBe(0);
+    expect(manager.hasAuthorization()).toBe(false);
+    // Paused after a failed presentation: no second prompt right away.
+    expect(await manager.ensureAuthorized()).toBe(false);
+    expect(signer.calls).toBe(1);
   });
 
   test('re-authorization after reset gets a fresh created_at and event id', async () => {
