@@ -1,4 +1,8 @@
-import type { JSONRPCResponse } from '@contextvm/mcp-sdk/types.js';
+import type {
+  JSONRPCMessage,
+  JSONRPCRequest,
+  JSONRPCResponse,
+} from '@contextvm/mcp-sdk/types.js';
 import { LruCache } from '../../core/utils/lru-cache.js';
 
 /**
@@ -15,6 +19,20 @@ export interface PendingRequest {
   progressToken?: string;
   /** Minimal context about the original request (safe to store; no arguments). */
   originalRequestContext?: OriginalRequestContext;
+  /**
+   * The request as sent, kept only when CEP-75 authorization is configured so
+   * the transport can retry it after a `-32044` error.
+   */
+  originalMessage?: JSONRPCRequest;
+  /** Whether this request was already retried after a `-32044` (at most once). */
+  authRetried?: boolean;
+  /** CEP-75 binding generation current when the request was sent. */
+  authGeneration?: number;
+  /**
+   * Set for transport-internal requests (CEP-75 authorization presentation):
+   * receives the response instead of the MCP consumer.
+   */
+  internalResponseHandler?: (response: JSONRPCMessage) => void;
 }
 
 /**

@@ -124,6 +124,15 @@ export const NOSTR_TAGS = {
 
   /** CEP-8 payment interaction negotiation tag. */
   PAYMENT_INTERACTION: 'payment_interaction',
+
+  /** CEP-75 tag carrying a serialized transport key authorization event. */
+  AUTHORIZATION: 'authorization',
+
+  /** CEP-75 discovery tag: `required` or `optional`. */
+  SUPPORT_AUTHORIZATION: 'support_authorization',
+
+  /** CEP-75 discovery tag: the longest authorization lifetime the server accepts, in seconds. */
+  AUTHORIZATION_MAX_LIFETIME: 'authorization_max_lifetime',
 } as const;
 
 export const DEFAULT_LRU_SIZE = 5000;

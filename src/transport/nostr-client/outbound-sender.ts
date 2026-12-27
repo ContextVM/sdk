@@ -7,10 +7,28 @@ import { type Logger } from '../../core/utils/logger.js';
 import {
   type ClientCorrelationStore,
   type OriginalRequestContext,
+  type PendingRequest,
 } from './correlation-store.js';
 import { type ClientCapabilityNegotiator } from '../capability-negotiator.js';
 import { sendOversizedClientRequest } from './oversized-client-sender.js';
 import type { ResolveSafeOversizedChunkSizeParams } from '../base-nostr-transport.js';
+
+/**
+ * Per-send options for {@link ClientOutboundSender.sendRequest}.
+ */
+export interface OutboundSendOptions {
+  /** Extra tags for a request event (for example a CEP-75 `authorization` tag). */
+  extraTags?: string[][];
+  /** Marks the request as already retried after a `-32044` error. */
+  authRetried?: boolean;
+  /** Routes the response to the transport instead of the MCP consumer. */
+  internalResponseHandler?: (response: JSONRPCMessage) => void;
+  /**
+   * JSON-RPC id to restore on the response when the request is sent under a
+   * different id (CEP-75 retries use a fresh id so their event id differs).
+   */
+  originalRequestId?: string | number;
+}
 
 export interface ClientOutboundSenderDeps {
   serverPubkey: string;
@@ -47,6 +65,12 @@ export interface ClientOutboundSenderDeps {
   resolveSafeOversizedChunkSize: (
     params: ResolveSafeOversizedChunkSizeParams,
   ) => Promise<number>;
+  /** Keep the sent request on its pending entry so it can be retried (CEP-75). */
+  retainOriginalMessages?: boolean;
+  /** Current CEP-75 binding generation, recorded on each pending request. */
+  getAuthGeneration?: () => number;
+  /** Ensures a CEP-75 binding before starting a fragmented request. */
+  ensureAuthorizationBeforeFragmented?: () => Promise<boolean>;
   logger: Logger;
 }
 
@@ -59,8 +83,21 @@ export class ClientOutboundSender {
   /**
    * Sends an MCP message to the server, registering correlation when applicable.
    */
-  public async sendRequest(message: JSONRPCMessage): Promise<string> {
+  public async sendRequest(
+    message: JSONRPCMessage,
+    options: OutboundSendOptions = {},
+  ): Promise<string> {
     const isRequest = isJSONRPCRequest(message);
+    const retryState = isRequest
+      ? {
+          originalMessage: this.deps.retainOriginalMessages
+            ? message
+            : undefined,
+          authRetried: options.authRetried,
+          authGeneration: this.deps.getAuthGeneration?.(),
+          internalResponseHandler: options.internalResponseHandler,
+        }
+      : {};
 
     // Bind any pending CEP-41 open-stream placeholder to this request's progress
     // token SYNCHRONOUSLY, before the request is published. `callToolStream`
@@ -102,10 +139,20 @@ export class ClientOutboundSender {
           );
 
         if (publishedEventSize > this.deps.oversizedThreshold) {
+          if (
+            this.deps.ensureAuthorizationBeforeFragmented &&
+            !(await this.deps.ensureAuthorizationBeforeFragmented())
+          ) {
+            throw new Error(
+              'CEP-75 authorization required before starting an oversized request',
+            );
+          }
           await this.sendOversizedRequest(
             message,
             String(progressToken),
             giftWrapKind,
+            retryState,
+            options.originalRequestId,
           );
 
           return 'oversized-transfer';
@@ -117,6 +164,10 @@ export class ClientOutboundSender {
       baseTags: this.deps.createRecipientTags(this.deps.serverPubkey),
       includeDiscovery: isRequest,
     });
+    // CEP-75: authorization tags ride only on requests.
+    if (isRequest && options.extraTags) {
+      tags.push(...options.extraTags.map((tag) => [...tag]));
+    }
 
     const giftWrapKind =
       this.deps.capabilityNegotiator.chooseOutboundGiftWrapKind();
@@ -135,11 +186,14 @@ export class ClientOutboundSender {
           ? this.deps.getOriginalRequestContext(message)
           : undefined;
         this.deps.correlationStore.registerRequest(eventId, {
-          originalRequestId: isRequest ? message.id : null,
+          originalRequestId: isRequest
+            ? (options.originalRequestId ?? message.id)
+            : null,
           isInitialize: isRequest && message.method === INITIALIZE_METHOD,
           progressToken:
             progressToken !== undefined ? String(progressToken) : undefined,
           originalRequestContext,
+          ...retryState,
         });
       },
       giftWrapKind,
@@ -159,6 +213,8 @@ export class ClientOutboundSender {
     >,
     progressToken: string,
     giftWrapKind: number,
+    retryState: Partial<PendingRequest>,
+    originalRequestIdOverride?: string | number,
   ): Promise<void> {
     const frameRecipientTags = this.deps.createRecipientTags(
       this.deps.serverPubkey,
@@ -202,11 +258,12 @@ export class ClientOutboundSender {
     // Register the original request for correlating the final response.
     if (endFrameEventId) {
       this.deps.correlationStore.registerRequest(endFrameEventId, {
-        originalRequestId: originalMessage.id,
+        originalRequestId: originalRequestIdOverride ?? originalMessage.id,
         isInitialize: originalMessage.method === INITIALIZE_METHOD,
         progressToken,
         originalRequestContext:
           this.deps.getOriginalRequestContext(originalMessage),
+        ...retryState,
       });
     }
 

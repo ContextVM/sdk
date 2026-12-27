@@ -7,6 +7,7 @@ import { NOSTR_TAGS } from '../../core/constants.js';
 import { getNostrEventTag } from '../../core/utils/serializers.js';
 import { queryTags } from '../../core/utils/utils.js';
 import type { PaymentInteractionMode } from '../../payments/types.js';
+import type { AuthorizationSupport } from '../../core/authorization/constants.js';
 
 export type ListEnvelopeType = 'tools' | 'resources' | 'templates' | 'prompts';
 
@@ -21,6 +22,9 @@ export class ServerMetadataStore {
   private serverResourceTemplatesListEvent: NostrEvent | undefined;
   private supportsOversizedTransfer = false;
   private supportsOpenStream = false;
+  private learnedServerName?: string;
+  private supportAuthorization?: AuthorizationSupport;
+  private authorizationMaxLifetime?: number;
   private effectivePaymentInteraction?: PaymentInteractionMode;
 
   public setEffectivePaymentInteraction(mode: PaymentInteractionMode): void {
@@ -39,6 +43,9 @@ export class ServerMetadataStore {
     this.serverResourceTemplatesListEvent = undefined;
     this.supportsOversizedTransfer = false;
     this.supportsOpenStream = false;
+    this.learnedServerName = undefined;
+    this.supportAuthorization = undefined;
+    this.authorizationMaxLifetime = undefined;
     this.effectivePaymentInteraction = undefined;
   }
 
@@ -137,6 +144,55 @@ export class ServerMetadataStore {
       this.serverInitializeEvent?.tags ?? [],
       NOSTR_TAGS.NAME,
     );
+  }
+
+  /**
+   * Learns CEP-75 first-message discovery hints (`name`, `support_authorization`,
+   * `authorization_max_lifetime`) from the first direct server message, including
+   * a `-32044` rejection. The first value seen wins.
+   */
+  public learnAuthorizationDiscoveryTags(
+    tags: readonly (readonly string[])[],
+  ): void {
+    const lookup = (name: string) =>
+      tags.find((tag) => tag[0] === name)?.[1];
+    if (this.learnedServerName === undefined) {
+      this.learnedServerName = lookup(NOSTR_TAGS.NAME);
+    }
+    if (this.supportAuthorization === undefined) {
+      const value = lookup(NOSTR_TAGS.SUPPORT_AUTHORIZATION);
+      if (value === 'required' || value === 'optional') {
+        this.supportAuthorization = value;
+      }
+    }
+    if (this.authorizationMaxLifetime === undefined) {
+      const raw = lookup(NOSTR_TAGS.AUTHORIZATION_MAX_LIFETIME);
+      const seconds = raw === undefined ? NaN : Number(raw);
+      if (Number.isSafeInteger(seconds) && seconds > 0) {
+        this.authorizationMaxLifetime = seconds;
+      }
+    }
+  }
+
+  /**
+   * CEP-75 `support_authorization` value learned from the server, if any.
+   */
+  public getServerAuthorizationSupport(): AuthorizationSupport | undefined {
+    return this.supportAuthorization;
+  }
+
+  /**
+   * CEP-75 `authorization_max_lifetime` in seconds learned from the server, if any.
+   */
+  public getServerAuthorizationMaxLifetime(): number | undefined {
+    return this.authorizationMaxLifetime;
+  }
+
+  /**
+   * Server display name from initialize tags or the first direct message.
+   */
+  public getServerName(): string | undefined {
+    return this.getServerInitializeName() ?? this.learnedServerName;
   }
 
   public getServerInitializeAbout(): string | undefined {

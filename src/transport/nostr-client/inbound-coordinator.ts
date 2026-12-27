@@ -188,6 +188,8 @@ export class ClientInboundCoordinator {
       return;
     }
 
+    this.deps.metadataStore.learnAuthorizationDiscoveryTags(event.tags);
+
     const discovered = parseDiscoveredPeerCapabilities(event.tags);
     if (discovered.discoveryTags.length === 0) {
       return;

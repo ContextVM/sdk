@@ -16,8 +16,10 @@ import { type CorrelationStore } from './correlation-store.js';
 import { type ClientSession } from './session-store.js';
 import { sendAcceptFrame } from './oversized-server-handler.js';
 import {
+  injectAuthPubkey,
   injectClientPubkey,
   injectRequestEventId,
+  stripAuthPubkey,
 } from '../../core/utils/utils.js';
 
 /**
@@ -44,6 +46,7 @@ export interface InboundNotificationDispatcherDeps {
     request: JSONRPCRequest,
     clientPubkey: string,
     wrapKind?: number,
+    authPubkey?: string,
   ) => void;
   handleIncomingNotification: (
     clientPubkey: string,
@@ -54,6 +57,7 @@ export interface InboundNotificationDispatcherDeps {
     isEncrypted: boolean,
     message: JSONRPCMessage,
     wrapKind?: number,
+    authPubkey?: string,
   ) => Promise<boolean>;
   cleanupDroppedRequest: (message: JSONRPCMessage) => void;
   shouldInjectRequestEventId: boolean;
@@ -80,10 +84,13 @@ export class InboundNotificationDispatcher {
       shouldSendAccept: boolean;
       isEncrypted: boolean;
       wrapKind?: number;
+      /** CEP-75 identity of the frame's transport key, if any. */
+      authPubkey?: string;
     },
     dispatch: (msg: JSONRPCMessage) => Promise<boolean>,
   ): boolean {
-    const { event, session, shouldSendAccept, isEncrypted, wrapKind } = ctx;
+    const { event, session, shouldSendAccept, isEncrypted, wrapKind, authPubkey } =
+      ctx;
 
     if (
       inboundMessage.method === 'notifications/progress' &&
@@ -247,11 +254,15 @@ export class InboundNotificationDispatcher {
             return;
           }
 
+          // The reassembled payload is client-controlled like any message.
+          stripAuthPubkey(synthetic);
+
           const authorized = await this.deps.authorizeReassembledMessage(
             event,
             isEncrypted,
             synthetic,
             wrapKind,
+            authPubkey,
           );
           if (!authorized) return;
 
@@ -262,6 +273,7 @@ export class InboundNotificationDispatcher {
               synthetic,
               event.pubkey,
               wrapKind,
+              authPubkey,
             );
 
             if (this.deps.shouldInjectRequestEventId) {
@@ -273,6 +285,10 @@ export class InboundNotificationDispatcher {
             }
           } else if (isJSONRPCNotification(synthetic)) {
             this.deps.handleIncomingNotification(event.pubkey, synthetic);
+          }
+
+          if (authPubkey) {
+            injectAuthPubkey(synthetic, authPubkey);
           }
 
           void dispatch(synthetic)
