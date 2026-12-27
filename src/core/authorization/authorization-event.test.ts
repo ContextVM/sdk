@@ -49,11 +49,12 @@ const verifyOptions = {
 };
 
 describe('buildAuthorizationTemplate', () => {
-  test('sets aud, cnf and exp from the parameters', () => {
+  test('sets typ, aud, cnf and exp from the parameters', () => {
     const template = validTemplate();
     expect(template.kind).toBe(TRANSPORT_AUTHORIZATION_KIND);
     expect(template.created_at).toBe(now);
     expect(template.tags).toEqual([
+      ['typ', 'cep-75'],
       ['aud', server],
       ['cnf', transport],
       ['exp', String(now + 3600)],
@@ -79,6 +80,35 @@ describe('verifyAuthorizationEvent', () => {
   > = [
     ['a non-event value', () => ({ kind: TRANSPORT_AUTHORIZATION_KIND })],
     ['the wrong kind', () => sign(validTemplate({ kind: 1 }))],
+    [
+      'a missing typ tag',
+      () =>
+        sign(
+          validTemplate({
+            tags: validTemplate().tags.filter((tag) => tag[0] !== 'typ'),
+          }),
+        ),
+    ],
+    [
+      'a wrong typ tag',
+      () =>
+        sign(
+          validTemplate({
+            tags: validTemplate().tags.map((tag) =>
+              tag[0] === 'typ' ? ['typ', 'other'] : tag,
+            ),
+          }),
+        ),
+    ],
+    [
+      'two typ tags',
+      () =>
+        sign(
+          validTemplate({
+            tags: [...validTemplate().tags, ['typ', 'cep-75']],
+          }),
+        ),
+    ],
     [
       'a tampered signature',
       () => ({ ...sign(validTemplate()), content: 'changed' }),

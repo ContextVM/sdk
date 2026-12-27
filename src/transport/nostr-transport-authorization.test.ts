@@ -177,6 +177,64 @@ describe.serial('CEP-75 transport key authorization', () => {
     );
   }, 15000);
 
+  test('learns server name and support_authorization from the first -32044', async () => {
+    let seenSupport: string | undefined;
+    let seenName: string | undefined;
+    const ctxRef: { current?: { clientTransport: NostrClientTransport } } = {};
+    const ctx = await setup({
+      server: { authorization: { mode: 'required', maxLifetimeSeconds: 7200 } },
+      authorization: {
+        describe: (info) => {
+          seenSupport = ctxRef.current?.clientTransport.getServerAuthorizationSupport();
+          seenName = info.serverName;
+          return `${info.serverName} until ${info.exp}`;
+        },
+      },
+    });
+    ctxRef.current = ctx;
+
+    await ctx.client.connect(ctx.clientTransport);
+
+    expect(seenSupport).toBe('required');
+    expect(seenName).toBe('Auth Server');
+    expect(ctx.clientTransport.getServerAuthorizationSupport()).toBe('required');
+  }, 15000);
+
+  test('endAuthorizationBinding allows an immediate fresh authorization', async () => {
+    const ctx = await setup({
+      server: { authorization: { mode: 'required' } },
+      authorization: {},
+    });
+
+    await ctx.client.connect(ctx.clientTransport);
+    await ctx.client.callTool({ name: 'whoami' });
+    expect(ctx.identitySigner.signCalls).toBe(1);
+
+    expect(
+      ctx.serverTransport.endAuthorizationBinding(ctx.transportPubkey),
+    ).toBe(true);
+    expect(await ctx.clientTransport.authorize()).toBe(true);
+    expect(ctx.identitySigner.signCalls).toBe(2);
+  }, 15000);
+
+  test('an oversized first request establishes a binding before sending frames', async () => {
+    const ctx = await setup({
+      server: { authorization: { mode: 'required' } },
+      authorization: {},
+      client: { oversizedTransfer: { enabled: true, thresholdBytes: 512 } },
+    });
+
+    await ctx.client.connect(ctx.clientTransport);
+    const result = await ctx.client.callTool(
+      { name: 'whoami', arguments: { pad: 'x'.repeat(4_000) } },
+      undefined,
+      { onprogress: () => {} },
+    );
+    expect(ctx.clientTransport.hasAuthorization()).toBe(true);
+    expect(ctx.identitySigner.signCalls).toBe(1);
+    expect(result.isError).not.toBe(true);
+  }, 20000);
+
   test('a proactive client authorizes before its first request', async () => {
     const ctx = await setup({
       server: { authorization: { mode: 'required' } },

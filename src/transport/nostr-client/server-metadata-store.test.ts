@@ -254,6 +254,32 @@ describe('ServerMetadataStore', () => {
     expectDefaultState(store);
   });
 
+  test('learnAuthorizationDiscoveryTags learns from a first message and keeps first value', () => {
+    const store = new ServerMetadataStore();
+    store.learnAuthorizationDiscoveryTags([
+      ['name', 'Weather Server'],
+      ['support_authorization', 'required'],
+      ['authorization_max_lifetime', '3600'],
+    ]);
+    expect(store.getServerAuthorizationSupport()).toBe('required');
+    expect(store.getServerAuthorizationMaxLifetime()).toBe(3600);
+    expect(store.getServerName()).toBe('Weather Server');
+
+    store.learnAuthorizationDiscoveryTags([
+      ['name', 'Other'],
+      ['support_authorization', 'optional'],
+      ['authorization_max_lifetime', '60'],
+    ]);
+    expect(store.getServerAuthorizationSupport()).toBe('required');
+    expect(store.getServerAuthorizationMaxLifetime()).toBe(3600);
+    expect(store.getServerName()).toBe('Weather Server');
+
+    store.clear();
+    expect(store.getServerAuthorizationSupport()).toBeUndefined();
+    expect(store.getServerAuthorizationMaxLifetime()).toBeUndefined();
+    expect(store.getServerName()).toBeUndefined();
+  });
+
   test('clear is safe on an empty store', () => {
     const store = new ServerMetadataStore();
     store.clear();

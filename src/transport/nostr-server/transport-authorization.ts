@@ -48,7 +48,10 @@ export interface TransportAuthorizationOptions {
   /** Cap on bindings kept in memory; eviction acts like a restart. @default 10000 */
   maxBindings?: number;
   /**
-   * In `required` mode, decides which requests need an identity.
+   * In `required` mode, decides which requests need an identity. Notifications
+   * from unbound keys are still dropped (except lifecycle notifications, and
+   * those routed to an accepted request) per CEP-75, so clients must bind before
+   * starting CEP-22/41 transfers.
    * @default every request
    */
   requiresAuthorization?: (message: JSONRPCMessage) => boolean;

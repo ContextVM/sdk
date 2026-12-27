@@ -76,6 +76,42 @@ describe('TransportKeyBindingStore', () => {
     expect(store.bind('t1', binding('u1', 'e1'), now + 2).ok).toBe(false);
   });
 
+  test('accepts a fresh grant after logout even with client clock skew', () => {
+    const store = new TransportKeyBindingStore();
+    // Binding created 5 minutes ago; user logs out and immediately re-authorizes
+    // from a client clock 30 seconds behind the server.
+    store.bind('t1', binding('u1', 'e1', now - 300), now - 300);
+    store.endBinding('t1', now);
+    expect(store.bind('t1', binding('u1', 'e2', now - 30), now).ok).toBe(true);
+  });
+
+  test('accepts a fresh grant signed in the same second as logout', () => {
+    const store = new TransportKeyBindingStore();
+    store.bind('t1', binding('u1', 'e1', now), now);
+    store.endBinding('t1', now);
+    expect(store.bind('t1', binding('u1', 'e2', now), now).ok).toBe(true);
+  });
+
+  test('does not shorten an active binding with an older or shorter event', () => {
+    const store = new TransportKeyBindingStore();
+    store.bind('t1', { identity: 'u1', exp: now + 2000, eventId: 'e1', createdAt: now }, now);
+    const older = store.bind('t1', { identity: 'u1', exp: now + 1500, eventId: 'e0', createdAt: now - 10 }, now + 10);
+    expect(older.ok).toBe(true);
+    expect(store.getValidBinding('t1', now + 10)?.exp).toBe(now + 2000);
+    expect(store.getValidBinding('t1', now + 10)?.eventId).toBe('e1');
+
+    const newerShorter = store.bind('t1', { identity: 'u1', exp: now + 1900, eventId: 'e2', createdAt: now + 20 }, now + 20);
+    expect(newerShorter.ok).toBe(true);
+    expect(store.getValidBinding('t1', now + 20)?.exp).toBe(now + 2000);
+  });
+
+  test('rebinds after natural expiry to the same identity', () => {
+    const store = new TransportKeyBindingStore();
+    store.bind('t1', { identity: 'u1', exp: now + 100, eventId: 'e1', createdAt: now }, now);
+    expect(store.bind('t1', binding('u1', 'e2', now + 200), now + 200).ok).toBe(true);
+    expect(store.getValidBinding('t1', now + 200)?.exp).toBe(now + 300);
+  });
+
   test('ends every binding for an identity', () => {
     const store = new TransportKeyBindingStore();
     store.bind('t1', binding('u1', 'e1'), now);

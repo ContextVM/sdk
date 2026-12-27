@@ -3,7 +3,6 @@ import {
   type JSONRPCRequest,
   isJSONRPCErrorResponse,
   isJSONRPCRequest,
-  isJSONRPCResultResponse,
 } from '@contextvm/mcp-sdk/types.js';
 import { getAuthorizationRequiredError } from '../../core/authorization/authorization-event.js';
 import type { AuthorizationRequiredErrorData } from '../../core/authorization/constants.js';
@@ -92,6 +91,15 @@ export class ClientAuthorizationFlow {
   }
 
   /**
+   * Ensures a binding exists before a fragmented (CEP-22) request starts, since
+   * its frames cannot carry the authorization tag (CEP-75).
+   */
+  public async ensureAuthorizationBeforeFragmented(): Promise<boolean> {
+    if (this.manager.hasAuthorization()) return true;
+    return this.manager.ensureAuthorized();
+  }
+
+  /**
    * Intercepts a response before normal delivery.
    * @returns true when the flow took ownership of the response.
    */
@@ -131,8 +139,9 @@ export class ClientAuthorizationFlow {
   }
 
   /**
-   * Presents an `authorization` tag on an internal `ping` request. Only a
-   * successful `ping` result counts as the server holding the binding.
+   * Presents an `authorization` tag on an internal `ping` request. Any response
+   * other than `-32044` confirms the binding (including a JSON-RPC error such as
+   * `-32601`); only `-32044`, a send failure or a timeout fails it.
    */
   private presentTag(tag: string[]): Promise<boolean> {
     const ping: JSONRPCRequest = {
@@ -153,7 +162,10 @@ export class ClientAuthorizationFlow {
           extraTags: [tag],
           internalResponseHandler: (response) => {
             clearTimeout(timer);
-            resolve(isJSONRPCResultResponse(response));
+            resolve(
+              !isJSONRPCErrorResponse(response) ||
+                !getAuthorizationRequiredError(response),
+            );
           },
         })
         .then((id) => {

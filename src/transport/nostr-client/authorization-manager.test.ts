@@ -131,6 +131,19 @@ describe('ClientAuthorizationManager', () => {
     expect(manager.shouldRenew()).toBe(true);
   });
 
+  test('re-authorization after reset gets a fresh created_at and event id', async () => {
+    const signer = new TestSigner();
+    const { manager, presented } = createManager(signer);
+    expect(await manager.ensureAuthorized()).toBe(true);
+    manager.reset();
+    expect(await manager.ensureAuthorized()).toBe(true);
+    expect(signer.calls).toBe(2);
+    const first = JSON.parse(presented[0]![1]) as NostrEvent;
+    const second = JSON.parse(presented[1]![1]) as NostrEvent;
+    expect(second.created_at).toBe(first.created_at + 1);
+    expect(second.id).not.toBe(first.id);
+  });
+
   test('does not send the tag in plaintext without consent', async () => {
     const signer = new TestSigner();
     const manager = new ClientAuthorizationManager({

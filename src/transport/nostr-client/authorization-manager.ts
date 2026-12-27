@@ -86,7 +86,7 @@ export interface ClientAuthorizationManagerDeps {
   getServerMaxLifetime: () => number | undefined;
   /**
    * Presents an `authorization` tag to the server on an ordinary request and
-   * resolves true once a successful response confirms the binding.
+   * resolves true once any non-`-32044` response confirms the binding.
    */
   presentTag: (tag: string[]) => Promise<boolean>;
   logger: Logger;
@@ -108,6 +108,7 @@ export class ClientAuthorizationManager {
   private failedUntil = 0;
   private identityPubkey?: string;
   private bindingGeneration = 0;
+  private lastRequestedCreatedAt?: number;
   private readonly now: () => number;
 
   constructor(private readonly deps: ClientAuthorizationManagerDeps) {
@@ -199,7 +200,14 @@ export class ClientAuthorizationManager {
       options.lifetimeSeconds ?? DEFAULT_CLIENT_AUTHORIZATION_LIFETIME_SECONDS,
       maxLifetime,
     );
-    const createdAt = this.now();
+    // Strictly increasing `created_at` so a re-authorization in the same second
+    // never produces an identical Nostr event id (which would be on a server's
+    // ended-event list, or dropped as a duplicate).
+    const createdAt = Math.max(
+      this.now(),
+      (this.lastRequestedCreatedAt ?? 0) + 1,
+    );
+    this.lastRequestedCreatedAt = createdAt;
     const exp = createdAt + lifetime;
     const describe = options.describe ?? defaultDescription;
     const template = buildAuthorizationTemplate({
@@ -249,6 +257,10 @@ export class ClientAuthorizationManager {
     if (accepted) {
       this.binding = { createdAt, exp };
       this.bindingGeneration += 1;
+    } else {
+      // A failed or timed-out presentation must not trigger an immediate second
+      // prompt on the next `-32044` (for example after proactive auth).
+      this.failedUntil = this.now() + SIGNER_FAILURE_COOLDOWN_SECONDS;
     }
     return accepted;
   }

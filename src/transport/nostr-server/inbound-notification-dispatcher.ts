@@ -89,14 +89,8 @@ export class InboundNotificationDispatcher {
     },
     dispatch: (msg: JSONRPCMessage) => Promise<boolean>,
   ): boolean {
-    const {
-      event,
-      session,
-      shouldSendAccept,
-      isEncrypted,
-      wrapKind,
-      authPubkey,
-    } = ctx;
+    const { event, session, shouldSendAccept, isEncrypted, wrapKind, authPubkey } =
+      ctx;
 
     if (
       inboundMessage.method === 'notifications/progress' &&
@@ -271,7 +265,6 @@ export class InboundNotificationDispatcher {
             authPubkey,
           );
           if (!authorized) return;
-
 
           if (isJSONRPCRequest(synthetic)) {
             this.deps.handleIncomingRequest(

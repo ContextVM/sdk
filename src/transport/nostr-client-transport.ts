@@ -354,6 +354,11 @@ export class NostrClientTransport
         this.resolveSafeOversizedChunkSize.bind(this),
       retainOriginalMessages: options.authorization !== undefined,
       getAuthGeneration: () => this.authorizationFlow?.manager.generation ?? 0,
+      ensureAuthorizationBeforeFragmented: options.authorization
+        ? async () =>
+            (await this.authorizationFlow?.ensureAuthorizationBeforeFragmented()) ??
+            true
+        : undefined,
       logger: this.logger,
     });
 
@@ -367,7 +372,7 @@ export class NostrClientTransport
           this.outboundSender.sendRequest(message, sendOptions),
         deliverMessage: this.deliverMessage.bind(this),
         getTransportPubkey: () => this.getPublicKey(),
-        getServerName: () => this.metadataStore.getServerInitializeName(),
+        getServerName: () => this.metadataStore.getServerName(),
         getServerMaxLifetime: () =>
           this.metadataStore.getServerAuthorizationMaxLifetime(),
         logger: this.logger,

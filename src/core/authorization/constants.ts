@@ -30,7 +30,7 @@ export const AUTHORIZATION_CLOCK_SKEW_SECONDS = 60;
  * Tags a CEP-75 authorization event may carry. `scope` is reserved for a
  * scopes extension this SDK does not implement, so it is rejected.
  */
-export const AUTHORIZATION_EVENT_TAGS = ['aud', 'cnf', 'exp'] as const;
+export const AUTHORIZATION_EVENT_TAGS = ['typ', 'aud', 'cnf', 'exp'] as const;
 
 /**
  * `reason` values carried in a `-32044` error's `data`.

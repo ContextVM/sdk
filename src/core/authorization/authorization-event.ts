@@ -42,6 +42,7 @@ export function buildAuthorizationTemplate(
     created_at: createdAt,
     content: params.content ?? '',
     tags: [
+      ['typ', 'cep-75'],
       ['aud', params.serverPubkey],
       ['cnf', params.transportPubkey],
       ['exp', String(createdAt + lifetime)],
@@ -124,6 +125,9 @@ export function verifyAuthorizationEvent(
   }
   if (event.kind !== TRANSPORT_AUTHORIZATION_KIND) {
     return { ok: false, error: `unexpected kind ${event.kind}` };
+  }
+  if (singleTagValue(event, 'typ') !== 'cep-75') {
+    return { ok: false, error: 'missing or invalid typ' };
   }
 
   // Reject unknown tags (including `scope`) so a restriction this server does
@@ -226,7 +230,8 @@ export function createAuthorizationTag(event: NostrEvent): string[] {
 
 /**
  * Checks that a signer returned the event the client requested (client step 4):
- * signed by the expected identity, with unchanged `aud`, `cnf` and `exp`.
+ * signed by the expected identity, with `typ` `cep-75` and unchanged `aud`,
+ * `cnf` and `exp`.
  */
 export function checkSignedAuthorization(
   signed: NostrEvent,

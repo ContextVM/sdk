@@ -28,11 +28,13 @@ interface BindingRecord extends TransportKeyBinding {
 }
 
 /**
- * Per-key record of an early end: events issued at or before `cutoff` can
- * never restore a binding. Kept until `until` (the latest `exp` seen).
+ * Per-key record of an early end. Ended event ids are rejected until their `exp`
+ * (CEP-75 Ending a Session), and events older than the last one presented before
+ * the end cannot restore it either (so pre-signed renewals cannot undo a logout).
  */
 interface EndedKey {
-  cutoff: number;
+  eventIds: Set<string>;
+  maxCreatedAt: number;
   until: number;
 }
 
@@ -48,9 +50,9 @@ export type BindResult =
  * remembers the key's identity after `exp`, so one transport key can never be
  * rebound to a second identity while the server still holds the record.
  *
- * Ending a binding early records a `created_at` cutoff for the key rather than
- * a single event id, so no authorization event the key presented before the
- * end (an earlier renewal, or a pre-signed one) can restore it.
+ * Ending a binding early remembers the ended event's id until its `exp` and
+ * blocks older events the key had already presented (such as a pre-signed
+ * renewal), without blocking freshly signed authorizations.
  */
 export class TransportKeyBindingStore {
   private readonly bindings: LruCache<BindingRecord>;
@@ -85,8 +87,14 @@ export class TransportKeyBindingStore {
     binding: TransportKeyBinding,
     now: number,
   ): BindResult {
-    const ended = this.getEndedKey(transportPubkey, now);
-    if (ended && binding.createdAt <= ended.cutoff) {
+    const ended = this.endedKeys.get(transportPubkey);
+    if (ended && ended.until <= now) {
+      this.endedKeys.delete(transportPubkey);
+    } else if (
+      ended &&
+      (ended.eventIds.has(binding.eventId) ||
+        binding.createdAt < ended.maxCreatedAt)
+    ) {
       return { ok: false, error: 'authorization was ended by the server' };
     }
     const existing = this.bindings.get(transportPubkey);
@@ -94,6 +102,24 @@ export class TransportKeyBindingStore {
       return {
         ok: false,
         error: 'transport key is bound to a different identity',
+      };
+    }
+    if (
+      existing &&
+      !existing.ended &&
+      existing.exp > now &&
+      (binding.createdAt < existing.createdAt || binding.exp < existing.exp)
+    ) {
+      // Only a newer event replaces an active binding (CEP-75 Bindings): an
+      // older or shorter presentation must not shorten it.
+      return {
+        ok: true,
+        binding: {
+          identity: existing.identity,
+          exp: existing.exp,
+          eventId: existing.eventId,
+          createdAt: existing.createdAt,
+        },
       };
     }
     // The binding follows the newest presented event.
@@ -118,9 +144,15 @@ export class TransportKeyBindingStore {
     if (!record || record.ended || record.exp <= now) return false;
     // Keep the record so the key stays tied to this identity.
     record.ended = true;
+    for (const [key, entry] of this.endedKeys) {
+      if (entry.until <= now) this.endedKeys.delete(key);
+    }
     const previous = this.endedKeys.get(transportPubkey);
+    const eventIds = new Set(previous?.eventIds);
+    eventIds.add(record.eventId);
     this.endedKeys.set(transportPubkey, {
-      cutoff: Math.max(now, record.maxCreatedAt, previous?.cutoff ?? 0),
+      eventIds,
+      maxCreatedAt: Math.max(record.maxCreatedAt, previous?.maxCreatedAt ?? 0),
       until: Math.max(record.maxExp, previous?.until ?? 0),
     });
     return true;
@@ -154,13 +186,4 @@ export class TransportKeyBindingStore {
     this.endedKeys.clear();
   }
 
-  private getEndedKey(
-    transportPubkey: string,
-    now: number,
-  ): EndedKey | undefined {
-    for (const [key, ended] of this.endedKeys) {
-      if (ended.until <= now) this.endedKeys.delete(key);
-    }
-    return this.endedKeys.get(transportPubkey);
-  }
 }

@@ -443,14 +443,7 @@ export class ServerInboundCoordinator {
 
         const intercepted = this.inboundNotificationDispatcher?.tryIntercept(
           inboundMessage,
-          {
-            event,
-            session,
-            shouldSendAccept,
-            isEncrypted,
-            wrapKind,
-            authPubkey,
-          },
+          { event, session, shouldSendAccept, isEncrypted, wrapKind, authPubkey },
           (msg) => dispatch(0, msg),
         );
         if (intercepted) return;
@@ -507,15 +500,13 @@ export class ServerInboundCoordinator {
     if (!isJSONRPCRequest(message)) {
       return;
     }
-    // Claim only deniedEventIds (not seenEventIds): a later fresh authorization
-    // still works, while relay replays of a rejected event do not consume reply
-    // budget or emit repeated errors.
+    // Only claim denied events here (not seenEventIds): a later re-presentation
+    // with a valid authorization on a fresh event still works, while relay
+    // replays of a rejected event do not consume reply budget or re-notify.
     if (this.deniedEventIds.has(event.id)) return;
     this.deniedEventIds.set(event.id, true);
 
     const gate = this.deps.authorizationGate;
-    // Replies cost an encrypt and a publish per unauthenticated event; past
-    // the budget the request is still rejected, just without a reply.
     if (gate && !gate.allowRejectionReply(event.pubkey)) {
       this.deps.logger.debug('Authorization reply budget exhausted', {
         pubkey: event.pubkey,

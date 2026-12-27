@@ -69,6 +69,8 @@ export interface ClientOutboundSenderDeps {
   retainOriginalMessages?: boolean;
   /** Current CEP-75 binding generation, recorded on each pending request. */
   getAuthGeneration?: () => number;
+  /** Ensures a CEP-75 binding before starting a fragmented request. */
+  ensureAuthorizationBeforeFragmented?: () => Promise<boolean>;
   logger: Logger;
 }
 
@@ -137,6 +139,14 @@ export class ClientOutboundSender {
           );
 
         if (publishedEventSize > this.deps.oversizedThreshold) {
+          if (
+            this.deps.ensureAuthorizationBeforeFragmented &&
+            !(await this.deps.ensureAuthorizationBeforeFragmented())
+          ) {
+            throw new Error(
+              'CEP-75 authorization required before starting an oversized request',
+            );
+          }
           await this.sendOversizedRequest(
             message,
             String(progressToken),
