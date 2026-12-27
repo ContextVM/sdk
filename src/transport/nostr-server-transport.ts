@@ -263,6 +263,8 @@ export class NostrServerTransport
       excludedCapabilities: options.excludedCapabilities,
       isCapabilityExcluded: options.isCapabilityExcluded,
       isAnnouncedServer: options.isAnnouncedServer ?? options.isPublicServer,
+      isStreamOwner: (clientPubkey, progressToken) =>
+        this.openStreamFactory.ownsStream(clientPubkey, progressToken),
     });
 
     this.subscriptionStore = new SubscriptionStore();

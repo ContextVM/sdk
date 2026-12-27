@@ -1,9 +1,10 @@
-import { describe, expect, test, mock } from 'bun:test';
+import { describe, expect, test, mock, spyOn } from 'bun:test';
 import type { RelayHandler } from '../core/interfaces.js';
 import { EncryptionMode } from '../core/interfaces.js';
 import { CTXVM_MESSAGES_KIND, GIFT_WRAP_KIND } from '../core/constants.js';
 import { encryptMessage } from '../core/encryption.js';
 import type { NostrEvent } from 'nostr-tools';
+import type { JSONRPCMessage } from '@contextvm/mcp-sdk/types.js';
 import {
   finalizeEvent,
   generateSecretKey,
@@ -34,14 +35,17 @@ function makeTransport(options: {
     method: string;
     name?: string;
   }) => boolean | Promise<boolean>;
+  openStream?: { enabled?: boolean };
+  relayHandler?: RelayHandler;
 }): NostrServerTransport {
   return new NostrServerTransport({
     signer: new PrivateKeySigner(Buffer.from(options.sk).toString('hex')),
-    relayHandler: makeNoopRelayHandler(),
+    relayHandler: options.relayHandler ?? makeNoopRelayHandler(),
     encryptionMode: options.encryptionMode ?? EncryptionMode.DISABLED,
     allowedPublicKeys: options.allowedPublicKeys,
     excludedCapabilities: options.excludedCapabilities,
     isCapabilityExcluded: options.isCapabilityExcluded,
+    openStream: options.openStream,
   });
 }
 
@@ -157,7 +161,7 @@ describe('server transport inbound authorization', () => {
     expect(state.correlationStore.eventRouteCount).toBe(0);
   });
 
-  test('rejects open-stream frames from an unlisted key when notifications/progress is statically excluded', async () => {
+  test('rejects open-stream start frames from an unlisted key when notifications/progress is statically excluded', async () => {
     const serverSk = generateSecretKey();
     const serverPubkey = getPublicKey(serverSk);
     const allowedPubkey = getPublicKey(generateSecretKey());
@@ -274,6 +278,175 @@ describe('server transport inbound authorization', () => {
     expect(
       transport.getInternalStateForTesting().correlationStore.eventRouteCount,
     ).toBe(0);
+  });
+});
+
+describe('server transport open-stream control-frame authorization', () => {
+  function openStreamFrame(frameType: string): JSONRPCMessage {
+    return {
+      jsonrpc: '2.0',
+      method: 'notifications/progress',
+      params: {
+        progressToken: 'public-token',
+        progress: 1,
+        cvm: {
+          type: 'open-stream',
+          frameType,
+          nonce: 'nonce-1',
+          reason: 'done',
+        },
+      },
+    } as JSONRPCMessage;
+  }
+
+  async function createPublicStreamOwner(options?: {
+    relayHandler?: RelayHandler;
+  }): Promise<{
+    transport: NostrServerTransport;
+    clientSk: Uint8Array;
+    clientPubkey: string;
+    serverPubkey: string;
+  }> {
+    const serverSk = generateSecretKey();
+    const serverPubkey = getPublicKey(serverSk);
+    const allowedPubkey = getPublicKey(generateSecretKey());
+    const clientSk = generateSecretKey();
+    const clientPubkey = getPublicKey(clientSk);
+    const transport = makeTransport({
+      sk: serverSk,
+      relayHandler: options?.relayHandler,
+      allowedPublicKeys: [allowedPubkey],
+      excludedCapabilities: [
+        { method: 'tools/call', name: 'public' },
+        { method: 'notifications/progress' },
+      ],
+      openStream: { enabled: true },
+    });
+    transport.onmessage = mock(() => {});
+
+    const requestEvent = finalizeEvent(
+      {
+        kind: CTXVM_MESSAGES_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['p', serverPubkey]],
+        content: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'public',
+            arguments: {},
+            _meta: { progressToken: 'public-token' },
+          },
+        }),
+      },
+      clientSk,
+    );
+    await transport['processIncomingEvent'](requestEvent);
+
+    return { transport, clientSk, clientPubkey, serverPubkey };
+  }
+
+  test('allows ping, pong, and abort from an unlisted existing stream owner', async () => {
+    const { transport, clientPubkey } = await createPublicStreamOwner();
+    const policy = transport['authorizationPolicy'];
+
+    for (const frameType of ['ping', 'pong', 'abort']) {
+      expect(
+        await policy.authorize(clientPubkey, openStreamFrame(frameType)),
+      ).toEqual({ allowed: true });
+    }
+
+    // A new transfer from the same unlisted sender is still denied.
+    expect(
+      await policy.authorize(clientPubkey, openStreamFrame('start')),
+    ).toEqual({ allowed: false, shouldReplyUnauthorized: false });
+
+    // A different sender cannot use the existing stream's token.
+    expect(
+      await policy.authorize(
+        getPublicKey(generateSecretKey()),
+        openStreamFrame('pong'),
+      ),
+    ).toEqual({ allowed: false, shouldReplyUnauthorized: false });
+  });
+
+  test('delivers unlisted owner ping and pong control frames to the public stream writer', async () => {
+    const published: NostrEvent[] = [];
+    const relayHandler = {
+      ...makeNoopRelayHandler(),
+      async publish(event: NostrEvent): Promise<void> {
+        published.push(event);
+      },
+    } as RelayHandler;
+    const { transport, clientSk, serverPubkey } =
+      await createPublicStreamOwner({ relayHandler });
+
+    await transport['processIncomingEvent'](
+      signProgressNotification({
+        clientSk,
+        serverPubkey,
+        params: {
+          progressToken: 'public-token',
+          progress: 2,
+          cvm: {
+            type: 'open-stream',
+            frameType: 'ping',
+            nonce: 'owner-ping',
+          },
+        },
+      }),
+    );
+
+    let pongFrame: { frameType?: string; nonce?: string } | undefined;
+    await waitFor({
+      produce: () => {
+        for (const event of published) {
+          try {
+            const message = JSON.parse(event.content) as {
+              params?: { cvm?: { frameType?: string; nonce?: string } };
+            };
+            if (message.params?.cvm?.frameType === 'pong') {
+              pongFrame = message.params.cvm;
+              return pongFrame;
+            }
+          } catch {
+            // Ignore unrelated non-JSON payloads.
+          }
+        }
+        return undefined;
+      },
+    });
+
+    expect(pongFrame).toMatchObject({
+      frameType: 'pong',
+      nonce: 'owner-ping',
+    });
+
+    const writer = [
+      ...transport.getInternalStateForTesting().openStreamWriters.values(),
+    ][0];
+    expect(writer).toBeDefined();
+    const ackProbe = spyOn(writer!, 'ackProbe');
+
+    await transport['processIncomingEvent'](
+      signProgressNotification({
+        clientSk,
+        serverPubkey,
+        params: {
+          progressToken: 'public-token',
+          progress: 3,
+          cvm: {
+            type: 'open-stream',
+            frameType: 'pong',
+            nonce: 'probe-ack',
+          },
+        },
+      }),
+    );
+
+    expect(ackProbe).toHaveBeenCalledWith('probe-ack');
+    ackProbe.mockRestore();
   });
 });
 
