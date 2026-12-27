@@ -212,6 +212,30 @@ export class ServerOpenStreamFactory {
     );
   }
 
+  /**
+   * True when `clientPubkey` already owns the open stream for `progressToken`,
+   * either as a server-to-client writer or as a client-started input stream.
+   */
+  public ownsStream(clientPubkey: string, progressToken: string): boolean {
+    const eventId = this.deps.correlationStore.getEventIdByProgressToken(
+      progressToken,
+      clientPubkey,
+    );
+    if (eventId) {
+      const writer = this.writers.get(eventId);
+      if (
+        writer &&
+        this.writerMeta.get(eventId)?.clientPubkey === clientPubkey
+      ) {
+        return true;
+      }
+    }
+
+    return (
+      this.receiver.getSession(progressToken, clientPubkey) !== undefined
+    );
+  }
+
   private evictInputStream(clientPubkey: string, progressToken: string): void {
     this.inputSessions.delete(
       ServerOpenStreamFactory.senderKey(clientPubkey, progressToken),

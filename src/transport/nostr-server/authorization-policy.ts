@@ -13,6 +13,48 @@ import {
   isJSONRPCRequest,
   isJSONRPCNotification,
 } from '@contextvm/mcp-sdk/types.js';
+import { OpenStreamReceiver } from '../open-stream/index.js';
+import { OversizedTransferReceiver } from '../oversized-transfer/index.js';
+
+// Transport control frames are not MCP capabilities and must never bypass
+// pubkey authorization via capability exclusions.
+function isTransportFrameMessage(message: JSONRPCMessage): boolean {
+  if (!isJSONRPCNotification(message)) {
+    return false;
+  }
+  return (
+    message.method === 'notifications/progress' &&
+    (OversizedTransferReceiver.isOversizedFrame(message) ||
+      OpenStreamReceiver.isOpenStreamFrame(message))
+  );
+}
+
+// Only liveness/termination frames for an already-owned stream may be accepted
+// from unlisted senders; new transfers still require authorization.
+function getOwnedOpenStreamControlToken(
+  message: JSONRPCMessage,
+): string | undefined {
+  if (
+    !isJSONRPCNotification(message) ||
+    message.method !== 'notifications/progress' ||
+    !OpenStreamReceiver.isOpenStreamFrame(message)
+  ) {
+    return undefined;
+  }
+
+  const frameType = (
+    message.params?.cvm as { frameType?: string } | undefined
+  )?.frameType;
+  if (frameType !== 'ping' && frameType !== 'pong' && frameType !== 'abort') {
+    return undefined;
+  }
+
+  const progressToken = message.params?.progressToken;
+  if (progressToken === undefined || progressToken === null) {
+    return undefined;
+  }
+  return String(progressToken);
+}
 
 /**
  * Represents a capability exclusion pattern that can bypass whitelisting.
@@ -55,6 +97,12 @@ export interface AuthorizationPolicyOptions {
    * Also affects whether unauthorized responses are sent to unauthenticated clients.
    */
   isAnnouncedServer?: boolean;
+  /**
+   * Ownership check for open-stream control frames. Returning true allows
+   * ping/pong/abort from a sender that already owns the stream without
+   * bypassing pubkey authorization for new transfers.
+   */
+  isStreamOwner?: (clientPubkey: string, progressToken: string) => boolean;
 }
 
 /**
@@ -75,6 +123,10 @@ export class AuthorizationPolicy {
   private readonly isCapabilityExcludedCallback?: (
     exclusion: CapabilityExclusion,
   ) => boolean | Promise<boolean>;
+  private readonly isStreamOwner?: (
+    clientPubkey: string,
+    progressToken: string,
+  ) => boolean;
   public readonly isPublicServer?: boolean;
   public readonly isAnnouncedServer?: boolean;
 
@@ -83,6 +135,7 @@ export class AuthorizationPolicy {
     this.isPubkeyAllowed = options.isPubkeyAllowed;
     this.excludedCapabilities = options.excludedCapabilities;
     this.isCapabilityExcludedCallback = options.isCapabilityExcluded;
+    this.isStreamOwner = options.isStreamOwner;
     this.isPublicServer = options.isPublicServer;
     // Support both new and deprecated option names
     this.isAnnouncedServer =
@@ -155,6 +208,7 @@ export class AuthorizationPolicy {
     // Check if the message should bypass whitelisting due to excluded capabilities
     const shouldBypassWhitelisting =
       hasCapabilityExclusionRules &&
+      !isTransportFrameMessage(message) &&
       (isJSONRPCRequest(message) || isJSONRPCNotification(message)) &&
       (await this.isCapabilityExcluded(
         message.method,
@@ -167,6 +221,14 @@ export class AuthorizationPolicy {
 
     // If no pubkey authorization is configured, allow all non-excluded messages
     if (!hasStaticAllowlist && !hasDynamicPubkeyCheck) {
+      return { allowed: true };
+    }
+
+    const streamControlToken = getOwnedOpenStreamControlToken(message);
+    if (
+      streamControlToken !== undefined &&
+      this.isStreamOwner?.(clientPubkey, streamControlToken) === true
+    ) {
       return { allowed: true };
     }
 

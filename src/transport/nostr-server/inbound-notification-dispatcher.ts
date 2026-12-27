@@ -49,6 +49,12 @@ export interface InboundNotificationDispatcherDeps {
     clientPubkey: string,
     notification: JSONRPCMessage,
   ) => void;
+  authorizeReassembledMessage: (
+    event: NostrEvent,
+    isEncrypted: boolean,
+    message: JSONRPCMessage,
+    wrapKind?: number,
+  ) => Promise<boolean>;
   cleanupDroppedRequest: (message: JSONRPCMessage) => void;
   shouldInjectRequestEventId: boolean;
   injectClientPubkey: boolean;
@@ -72,11 +78,12 @@ export class InboundNotificationDispatcher {
       event: NostrEvent;
       session: ClientSession;
       shouldSendAccept: boolean;
+      isEncrypted: boolean;
       wrapKind?: number;
     },
     dispatch: (msg: JSONRPCMessage) => Promise<boolean>,
   ): boolean {
-    const { event, session, shouldSendAccept, wrapKind } = ctx;
+    const { event, session, shouldSendAccept, isEncrypted, wrapKind } = ctx;
 
     if (
       inboundMessage.method === 'notifications/progress' &&
@@ -239,6 +246,14 @@ export class InboundNotificationDispatcher {
             }
             return;
           }
+
+          const authorized = await this.deps.authorizeReassembledMessage(
+            event,
+            isEncrypted,
+            synthetic,
+            wrapKind,
+          );
+          if (!authorized) return;
 
           if (isJSONRPCRequest(synthetic)) {
             this.deps.handleIncomingRequest(
