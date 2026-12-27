@@ -126,6 +126,88 @@ describe('normalizeSchema', () => {
 
     expect(normalized).toEqual(schema);
   });
+
+  test('keeps property and definition names that match annotation keywords', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string', title: 'Issue title' },
+        description: { type: 'string' },
+        default: { type: 'boolean' },
+        'x-id': { type: 'integer' },
+        options: { $ref: '#/$defs/default' },
+      },
+      patternProperties: {
+        examples: { type: 'string' },
+      },
+      dependentSchemas: {
+        deprecated: { required: ['title'] },
+      },
+      dependentRequired: {
+        title: ['description'],
+      },
+      dependencies: {
+        readOnly: ['title'],
+      },
+      required: ['title', 'description'],
+      $defs: {
+        default: { type: 'object', description: 'Default options' },
+      },
+      definitions: {
+        writeOnly: { type: 'number' },
+      },
+    };
+
+    const normalized: unknown = normalizeSchema(schema);
+
+    expect(normalized).toEqual({
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        description: { type: 'string' },
+        default: { type: 'boolean' },
+        'x-id': { type: 'integer' },
+        options: { $ref: '#/$defs/default' },
+      },
+      patternProperties: {
+        examples: { type: 'string' },
+      },
+      dependentSchemas: {
+        deprecated: { required: ['title'] },
+      },
+      dependentRequired: {
+        title: ['description'],
+      },
+      dependencies: {
+        readOnly: ['title'],
+      },
+      required: ['title', 'description'],
+      $defs: {
+        default: { type: 'object' },
+      },
+      definitions: {
+        writeOnly: { type: 'number' },
+      },
+    });
+  });
+
+  test('leaves const and enum values unchanged', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        mode: { const: { title: 'fast', default: true } },
+        kind: { enum: [{ description: 'a', 'x-tag': 1 }, 'plain'] },
+        link: { const: { $ref: 'https://example.com/schema.json' } },
+      },
+    };
+
+    const normalized = normalizeSchema(schema);
+
+    expect(normalized).toEqual(schema);
+    expect(normalized.properties.mode.const).not.toBe(
+      schema.properties.mode.const,
+    );
+  });
 });
 
 describe('computeCommonSchemaHash', () => {
@@ -208,6 +290,32 @@ describe('computeCommonSchemaHash', () => {
     });
 
     expect(first).not.toBe(second);
+  });
+
+  test('changes when a property named like an annotation keyword changes', () => {
+    const withTitleType = (type: string): string =>
+      computeCommonSchemaHash({
+        name: 'create_issue',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            title: { type },
+          },
+          required: ['title'],
+        },
+      });
+
+    const withoutTitle = computeCommonSchemaHash({
+      name: 'create_issue',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        required: ['title'],
+      },
+    });
+
+    expect(withTitleType('string')).not.toBe(withTitleType('number'));
+    expect(withTitleType('string')).not.toBe(withoutTitle);
   });
 
   test('changes when outputSchema presence changes', () => {

@@ -16,12 +16,29 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// Keywords whose value maps names (property or definition names) to subschemas
+// or name lists. The names are data, so a property called `title` must not be removed.
+const SCHEMA_MAP_KEYWORDS = new Set([
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+  'dependentRequired',
+  'dependencies',
+]);
+
+// Keywords whose value is instance data, not a schema.
+const DATA_KEYWORDS = new Set(['const', 'enum']);
+
 /**
  * Recursively removes documentation-only JSON Schema fields used by CEP-15.
  *
  * The normalization rule explicitly strips non-functional fields such as `title`,
  * `description`, `examples`, `default`, `deprecated`, `readOnly`, `writeOnly`,
  * and any vendor extensions (`x-*`) while preserving compatibility-relevant structure.
+ * Names inside `properties`, `$defs` and similar maps are kept even when they match
+ * one of these keywords, and `const`/`enum` values are kept unchanged.
  *
  * @param schema The JSON Schema value to normalize.
  * @returns A normalized copy of the schema.
@@ -61,7 +78,24 @@ export function normalizeSchema<T>(schema: T): T {
       );
     }
 
-    normalized[key] = normalizeSchema(schema[key]);
+    const value = schema[key];
+
+    if (DATA_KEYWORDS.has(key)) {
+      normalized[key] = structuredClone(value);
+      return;
+    }
+
+    if (SCHEMA_MAP_KEYWORDS.has(key) && isPlainObject(value)) {
+      normalized[key] = Object.fromEntries(
+        Object.entries(value).map(([name, subschema]) => [
+          name,
+          normalizeSchema(subschema),
+        ]),
+      );
+      return;
+    }
+
+    normalized[key] = normalizeSchema(value);
   });
 
   return normalized as T;
