@@ -12,20 +12,25 @@ import {
   DEFAULT_TIMEOUT_MS,
   EPHEMERAL_GIFT_WRAP_KIND,
   GIFT_WRAP_KIND,
+  CTXVM_MESSAGES_KIND,
 } from '../../core/index.js';
 import { withTimeout } from '../../core/utils/utils.js';
-import { type EventDedupCache } from '../event-dedup-cache.js';
+import {
+  type EventFreshness,
+  isAddressedTo,
+  isFreshEvent,
+} from '../inbound-event-validation.js';
 
 /** Dependencies for the server-side event decryption and verification pipeline. */
 export interface ServerEventPipelineDeps {
   signer: NostrSigner;
   /** Tier 1 count-bounded LRU for pre-decrypt outer gift-wrap envelope IDs. */
   seenOuterEventIds: LruCache<true>;
-  /** Tier 2 age-bounded dedup cache for verified inner and unencrypted events. */
-  seenEventIds: EventDedupCache;
   encryptionMode: EncryptionMode;
   giftWrapMode: GiftWrapMode;
   getServerPubkey: () => Promise<string>;
+  getStartedAt: () => number;
+  freshness: EventFreshness;
   logger: Logger;
   onerror?: (error: Error) => void;
 }
@@ -37,20 +42,27 @@ export interface UnwrappedEvent {
   wrapKind?: number;
 }
 
-// Accept any matching recipient tag for compatibility with multi-recipient senders.
-function isAddressedTo(event: NostrEvent, pubkey: string): boolean {
-  return event.tags.some((tag) => tag[0] === 'p' && tag[1] === pubkey);
-}
-
-/** Handles gift-wrap decryption, signature verification, and dedup for the server transport. */
+/** Handles gift-wrap decryption, validation, and signature verification for the server transport. */
 export class ServerEventPipeline {
   constructor(private deps: ServerEventPipelineDeps) {}
 
   /**
-   * Decrypts and verifies an inbound event, returning the inner event or null if invalid/duplicate.
+   * Decrypts and verifies an inbound event, returning the inner event or null if invalid.
    */
   public async unwrap(event: NostrEvent): Promise<UnwrappedEvent | null> {
     try {
+      if (
+        event.kind !== CTXVM_MESSAGES_KIND &&
+        event.kind !== GIFT_WRAP_KIND &&
+        event.kind !== EPHEMERAL_GIFT_WRAP_KIND
+      ) {
+        this.deps.logger.debug('Skipping unsupported outer event kind', {
+          eventId: event.id,
+          kind: event.kind,
+        });
+        return null;
+      }
+
       const serverPubkey = await this.deps.getServerPubkey();
       if (
         event.kind === GIFT_WRAP_KIND ||
@@ -146,6 +158,15 @@ export class ServerEventPipeline {
         return null;
       }
 
+      if (currentEvent.kind !== CTXVM_MESSAGES_KIND) {
+        this.deps.logger.debug('Skipping inner event with unsupported kind', {
+          outerEventId: event.id,
+          innerEventId: currentEvent.id,
+          kind: currentEvent.kind,
+        });
+        return null;
+      }
+
       if (!isAddressedTo(currentEvent, serverPubkey)) {
         this.deps.logger.debug('Skipping inner event not addressed to server', {
           outerEventId: event.id,
@@ -155,15 +176,17 @@ export class ServerEventPipeline {
         return null;
       }
 
-      // Tier 2: age-bounded dedup keyed on the verified inner event's created_at.
-      if (this.deps.seenEventIds.has(currentEvent.id)) {
-        this.deps.logger.debug('Skipping duplicate decrypted inner event', {
-          outerEventId: event.id,
-          innerEventId: currentEvent.id,
-        });
+      if (!this.isFresh(currentEvent)) {
+        this.deps.logger.warn(
+          'Skipping stale or future-dated inner event',
+          {
+            outerEventId: event.id,
+            innerEventId: currentEvent.id,
+            createdAt: currentEvent.created_at,
+          },
+        );
         return null;
       }
-      this.deps.seenEventIds.add(currentEvent.id, currentEvent.created_at);
 
       return { event: currentEvent, isEncrypted: true, wrapKind: event.kind };
     } catch (error) {
@@ -211,16 +234,26 @@ export class ServerEventPipeline {
       return null;
     }
 
-    // Each relay delivers its own copy of a request. Mark only after the
-    // signature check so a bad-signature copy cannot suppress the real one.
-    if (this.deps.seenEventIds.has(event.id)) {
-      this.deps.logger.debug('Skipping duplicate unencrypted event', {
-        eventId: event.id,
-      });
+    if (!this.isFresh(event)) {
+      this.deps.logger.warn(
+        'Skipping stale or future-dated unencrypted event',
+        {
+          eventId: event.id,
+          createdAt: event.created_at,
+        },
+      );
       return null;
     }
-    this.deps.seenEventIds.add(event.id, event.created_at);
 
     return { event, isEncrypted: false };
+  }
+
+  private isFresh(event: NostrEvent): boolean {
+    return isFreshEvent(
+      event,
+      Math.floor(Date.now() / 1000),
+      this.deps.getStartedAt(),
+      this.deps.freshness,
+    );
   }
 }
