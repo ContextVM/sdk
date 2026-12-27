@@ -8,7 +8,8 @@ import {
 import { type NostrEvent } from 'nostr-tools';
 import { type Logger } from '../../core/utils/logger.js';
 import { type SessionStore, type ClientSession } from './session-store.js';
-import { NOSTR_TAGS } from '../../core/constants.js';
+import { DEFAULT_LRU_SIZE, NOSTR_TAGS } from '../../core/constants.js';
+import { LruCache } from '../../core/utils/lru-cache.js';
 import { type CorrelationStore } from './correlation-store.js';
 import { type SubscriptionStore } from './subscription-store.js';
 import {
@@ -18,6 +19,7 @@ import {
 import { type ServerOpenStreamFactory } from './open-stream-factory.js';
 import { type InboundNotificationDispatcher } from './inbound-notification-dispatcher.js';
 import { type InboundMiddlewareFn } from '../middleware.js';
+import { type EventDedupCache } from '../event-dedup-cache.js';
 import {
   injectClientPubkey,
   injectRequestEventId,
@@ -44,6 +46,8 @@ export interface ServerInboundCoordinatorDeps {
   correlationStore: CorrelationStore;
   subscriptionStore: SubscriptionStore;
   authorizationPolicy: AuthorizationPolicy;
+  /** Authoritative dedup cache; only authorized events may claim an ID. */
+  seenEventIds: EventDedupCache;
   openStreamFactory: ServerOpenStreamFactory;
   inboundMiddlewares: InboundMiddlewareFn[];
   injectClientPubkey: boolean;
@@ -80,6 +84,7 @@ export interface ServerInboundCoordinatorDeps {
  */
 export class ServerInboundCoordinator {
   private inboundNotificationDispatcher?: InboundNotificationDispatcher;
+  private readonly deniedEventIds = new LruCache<true>(DEFAULT_LRU_SIZE);
 
   constructor(private deps: ServerInboundCoordinatorDeps) {}
 
@@ -121,6 +126,32 @@ export class ServerInboundCoordinator {
           authDecision,
           wrapKind,
         );
+        return;
+      }
+
+      // Claim after authorization so unauthorized senders cannot fill or flush
+      // the dedup cache; the cache caps per-sender footprint and fails closed at
+      // global capacity.
+      if (this.deps.seenEventIds.has(event.id)) {
+        this.deps.logger.debug('Skipping duplicate inbound event', {
+          eventId: event.id,
+          pubkey: event.pubkey,
+        });
+        return;
+      }
+      if (
+        !this.deps.seenEventIds.add(
+          event.id,
+          event.created_at,
+          event.pubkey,
+        )
+      ) {
+        this.deps.logger.warn('Dropping inbound event: dedup cache rejected it', {
+          eventId: event.id,
+          pubkey: event.pubkey,
+          createdAt: event.created_at,
+          cacheSize: this.deps.seenEventIds.size,
+        });
         return;
       }
 
@@ -415,6 +446,18 @@ export class ServerInboundCoordinator {
     authDecision: AuthorizationDecision,
     wrapKind?: number,
   ): void {
+    // Suppress duplicate delivery noise (and repeated signed Unauthorized
+    // replies) with a bounded cache. Only checked on the denial path so a
+    // later allowlist change can still process the same event when allowed.
+    if (this.deniedEventIds.has(event.id)) {
+      this.deps.logger.debug('Skipping duplicate unauthorized event', {
+        eventId: event.id,
+        pubkey: event.pubkey,
+      });
+      return;
+    }
+    this.deniedEventIds.set(event.id, true);
+
     // A denied pubkey is a revocation: drop its subscriptions now instead
     // of letting it keep receiving resource updates until session eviction.
     this.deps.subscriptionStore.removeForClient(event.pubkey);
