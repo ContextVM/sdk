@@ -11,6 +11,7 @@ type NostrClientMessage =
 type NostrRelayMessage =
   | ['EVENT', string, Event]
   | ['EOSE', string]
+  | ['CLOSED', string, string]
   | ['OK', string, boolean, string]
   | ['NOTICE', string];
 
@@ -19,6 +20,12 @@ export type MockRelayStartOptions = {
   port?: number;
   /** If true, the relay will not send EOSE responses (simulates half-open/unresponsive). */
   unresponsive?: boolean;
+  /**
+   * If true, a REQ with a filter that names no author and no `#p` is turned
+   * away with CLOSED instead of answered (as relays that only serve scoped
+   * queries do).
+   */
+  restrictUnscopedFilters?: boolean;
   /** If set, purges stored events every N seconds. */
   purgeIntervalSeconds?: number;
 };
@@ -180,6 +187,20 @@ export function startMockRelay(
     }
 
     onREQ(subId: string, ...filters: Filter[]): void {
+      if (
+        options.restrictUnscopedFilters &&
+        filters.some(
+          (filter) => !filter.authors?.length && !filter['#p']?.length,
+        )
+      ) {
+        this.send([
+          'CLOSED',
+          subId,
+          'restricted: every filter must name #p or authors',
+        ]);
+        return;
+      }
+
       this.addSub(subId, filters);
 
       if (runtime.unresponsive) {

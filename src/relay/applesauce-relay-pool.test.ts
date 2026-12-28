@@ -969,6 +969,43 @@ describe('ApplesauceRelayPool Integration', () => {
     await relayPool.disconnect();
     relay.stop();
   }, 10000);
+
+  test('a relay that turns the liveness ping away with CLOSED does not get the pool rebuilt', async () => {
+    // One ordinary relay, and one that only serves filters naming an author
+    // or a #p: it answers the ping's filter with CLOSED, not EOSE.
+    const ordinary = await spawnMockRelayWithEnv({
+      DISABLE_MOCK_RESPONSES: 'true',
+    });
+    const restricted = await spawnMockRelayWithEnv({
+      DISABLE_MOCK_RESPONSES: 'true',
+      RESTRICT_UNSCOPED_FILTERS: 'true',
+    });
+
+    const relayPool = new ApplesauceRelayPool(
+      [ordinary.relayUrl, restricted.relayUrl],
+      { pingFrequencyMs: 300, pingTimeoutMs: 300 },
+    );
+    await relayPool.connect();
+    const rebuildTracker = trackRebuildCalls(relayPool);
+
+    // A scoped subscription, which both relays take.
+    const { publicKeyHex } = createTestSigner();
+    await relayPool.subscribe(
+      [{ kinds: [1], authors: [publicKeyHex] }],
+      () => {},
+    );
+
+    // Several ping rounds: each is answered, by EOSE or by CLOSED.
+    await sleep(TIMING.REBUILD_WAIT);
+    expect(rebuildTracker.calls).toEqual([]);
+    await expect(relayPool.probe()).resolves.toBe(true);
+
+    rebuildTracker.restore();
+    relayPool.unsubscribe();
+    await relayPool.disconnect();
+    ordinary.stop();
+    restricted.stop();
+  }, 10000);
 });
 
 describe('ApplesauceRelayPool configuration', () => {
@@ -1056,6 +1093,8 @@ describe('ApplesauceRelayPool terminal lifecycle', () => {
 /** Fake relay for probe tests: controllable EOSE responses via message$. */
 function createProbeFakeRelay(options?: {
   respondToPings?: boolean;
+  /** How a ping is answered: EOSE, or CLOSED by a relay that turns its filter away. */
+  pingAnswer?: 'EOSE' | 'CLOSED';
   connected?: boolean;
 }): {
   relay: {
@@ -1080,7 +1119,13 @@ function createProbeFakeRelay(options?: {
       if (respondToPings && Array.isArray(msg) && msg[0] === 'REQ') {
         // Answer asynchronously like a real relay: checkLiveness subscribes to
         // message$ after send(), so a synchronous emission would be lost.
-        queueMicrotask(() => message$.next(['EOSE', msg[1]]));
+        queueMicrotask(() =>
+          message$.next(
+            options?.pingAnswer === 'CLOSED'
+              ? ['CLOSED', msg[1], 'restricted: every filter must name #p']
+              : ['EOSE', msg[1]],
+          ),
+        );
       }
     },
     close: (): void => {},
@@ -1118,6 +1163,22 @@ describe('ApplesauceRelayPool.probe', () => {
       (msg) => Array.isArray(msg) && msg[0] === 'REQ',
     );
     expect(pings.length).toBe(1);
+    expect(rebuildTracker.calls.length).toBe(0);
+
+    rebuildTracker.restore();
+  });
+
+  test('resolves true and sends no rebuild when a relay turns the ping away with CLOSED', async () => {
+    const pool = new ApplesauceRelayPool(['wss://relay.example'], {
+      pingTimeoutMs: 50,
+    });
+    // The relay refuses the ping's filter: an answer, so it is alive.
+    const { relay } = createProbeFakeRelay({ pingAnswer: 'CLOSED' });
+    (pool as unknown as { relays: unknown[] }).relays = [relay];
+    registerProbeSubscription(pool);
+    const rebuildTracker = trackRebuildCalls(pool);
+
+    await expect(pool.probe(50)).resolves.toBe(true);
     expect(rebuildTracker.calls.length).toBe(0);
 
     rebuildTracker.restore();
