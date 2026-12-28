@@ -26,7 +26,9 @@ jobs:
         run: bun run build
 
       - name: Verify exports match package.json
-        run: bun run verify-exports
+        run: |
+          bun test --concurrent --timeout=60000 ./scripts/verify-exports.test.ts
+          bun run verify-exports
 
       - name: Check package with Publint
         run: bunx publint
