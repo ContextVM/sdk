@@ -338,6 +338,38 @@ export class ServerInboundCoordinator {
         index: number,
         msg: JSONRPCMessage,
       ): Promise<boolean> => {
+        // Direct and reassembled messages both enter the middleware chain here.
+        if (
+          index === 0 &&
+          'method' in msg &&
+          msg.method === 'notifications/cancelled' &&
+          isJSONRPCNotification(msg)
+        ) {
+          const params = msg.params;
+          const requestId: unknown = params?.requestId;
+          const eventId =
+            typeof requestId === 'string' ||
+            (typeof requestId === 'number' && Number.isInteger(requestId))
+              ? this.deps.correlationStore.getEventIdByOriginalRequestId(
+                  event.pubkey,
+                  requestId,
+                )
+              : undefined;
+          if (!params || eventId === undefined) {
+            // Never forward an untranslated ID: it could name another client's
+            // request as exposed to the underlying MCP server.
+            this.deps.logger.debug(
+              'Ignoring cancellation without a unique active request',
+              {
+                eventId: event.id,
+                pubkey: event.pubkey,
+              },
+            );
+            return false;
+          }
+          msg = { ...msg, params: { ...params, requestId: eventId } };
+        }
+
         const mw = middlewares[index];
         if (!mw) {
           const forwarded = await this.deps.forwardMessage(msg, event.pubkey);

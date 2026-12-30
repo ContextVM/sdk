@@ -49,6 +49,13 @@ export class LruCache<T> {
   }
 
   /**
+   * Gets a value without updating its recency.
+   */
+  peek(key: string): T | undefined {
+    return this.cache.get(key);
+  }
+
+  /**
    * Checks if a key exists in the cache without updating its position.
    */
   has(key: string): boolean {

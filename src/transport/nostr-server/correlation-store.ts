@@ -255,6 +255,37 @@ export class CorrelationStore {
   }
 
   /**
+   * Finds the active route for a client's original JSON-RPC request ID.
+   * Returns undefined if no route matches or if the client reused the ID
+   * for multiple active requests.
+   */
+  getEventIdByOriginalRequestId(
+    clientPubkey: string,
+    originalRequestId: string | number,
+  ): string | undefined {
+    const eventIds = this.clientEventIds.get(clientPubkey);
+    if (!eventIds) {
+      return undefined;
+    }
+
+    let match: string | undefined;
+    for (const eventId of eventIds) {
+      const route = this.eventRoutes.peek(eventId);
+      if (
+        route &&
+        route.clientPubkey === clientPubkey &&
+        route.originalRequestId === originalRequestId
+      ) {
+        if (match !== undefined) {
+          return undefined;
+        }
+        match = eventId;
+      }
+    }
+    return match;
+  }
+
+  /**
    * Gets the inbound Nostr request event for a given event ID.
    *
    * @param eventId The Nostr event ID
