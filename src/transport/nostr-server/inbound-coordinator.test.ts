@@ -421,7 +421,7 @@ describe('ServerInboundCoordinator payment_interaction', () => {
   test('ignores unknown payment_interaction on a notification without changing the session', async () => {
     const sent: JSONRPCMessage[] = [];
     let forwarded = 0;
-    const { coordinator, sessionStore } = createCoordinator({
+    const { coordinator, sessionStore, correlationStore } = createCoordinator({
       supportedPaymentInteraction: 'optional',
       sendMcpMessage: async (msg) => {
         sent.push(msg);
@@ -442,6 +442,7 @@ describe('ServerInboundCoordinator payment_interaction', () => {
       tags: [[NOSTR_TAGS.PAYMENT_INTERACTION, 'bogus']],
     };
 
+    correlationStore.registerEventRoute('d'.repeat(64), clientPubkey, 'req-1');
     await coordinator.authorizeAndProcessEvent(event, false, {
       jsonrpc: '2.0',
       method: 'notifications/cancelled',
