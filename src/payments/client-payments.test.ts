@@ -731,6 +731,18 @@ describe('withClientPayments()', () => {
     ).length;
     expect(progressCount).toBeGreaterThan(1);
 
+    // MCP requires progress to increase with each notification.
+    const progressValues = observed
+      .filter(
+        (m) => (m as { method?: string }).method === 'notifications/progress',
+      )
+      .map(
+        (m) => (m as { params?: { progress?: number } }).params?.progress ?? 0,
+      );
+    for (let i = 1; i < progressValues.length; i++) {
+      expect(progressValues[i]).toBeGreaterThan(progressValues[i - 1]);
+    }
+
     await paid.close();
   });
 
