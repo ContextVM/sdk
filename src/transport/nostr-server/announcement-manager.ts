@@ -182,6 +182,8 @@ export class AnnouncementManager {
   private isInitialized = false;
   private initializationPromise?: Promise<void>;
   private initializationResolver?: () => void;
+  /** Items gathered so far from paginated list results, by list key. */
+  private readonly pendingListPages = new Map<string, unknown[]>();
   private cachedCommonTags?: string[][];
 
   constructor(options: AnnouncementManagerOptions) {
@@ -571,10 +573,51 @@ export class AnnouncementManager {
       this.logger.info('Initialized');
     }
 
+    const completeResult = this.collectListPage(message.result);
+    if (!completeResult) {
+      return true; // Waiting for the next page
+    }
+
     // Publish the announcement as a Nostr event
-    await this.publishAnnouncementEvent(message.result as JSONRPCMessage);
+    await this.publishAnnouncementEvent(completeResult as JSONRPCMessage);
 
     return true;
+  }
+
+  /**
+   * Gathers the pages of a paginated list result. While the result carries a
+   * `nextCursor`, keeps its items and requests the next page, returning
+   * undefined. Returns the merged result, without `nextCursor`, on the last page.
+   * Results that are not list results are returned unchanged.
+   */
+  private collectListPage(
+    result: Record<string, unknown>,
+  ): Record<string, unknown> | undefined {
+    const key = (
+      Object.keys(announcementMethods) as (keyof typeof announcementMethods)[]
+    ).find((listKey) => Array.isArray(result[listKey]));
+    if (!key) {
+      return result;
+    }
+
+    const items = [
+      ...(this.pendingListPages.get(key) ?? []),
+      ...(result[key] as unknown[]),
+    ];
+    const { nextCursor, ...rest } = result;
+    if (typeof nextCursor === 'string' && nextCursor) {
+      this.pendingListPages.set(key, items);
+      this.onDispatchMessage({
+        jsonrpc: '2.0',
+        id: 'announcement',
+        method: announcementMethods[key],
+        params: { cursor: nextCursor },
+      });
+      return undefined;
+    }
+
+    this.pendingListPages.delete(key);
+    return { ...rest, [key]: items };
   }
 
   /**

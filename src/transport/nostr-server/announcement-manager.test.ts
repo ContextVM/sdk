@@ -392,6 +392,50 @@ describe('AnnouncementManager', () => {
       expect(publishedEvent!.kind).toBe(TOOLS_LIST_KIND);
       expect(JSON.parse(publishedEvent!.content).tools).toEqual([]);
     });
+
+    test('follows nextCursor and publishes every page of a paginated list', async () => {
+      const tool = (name: string) => ({
+        name,
+        inputSchema: { type: 'object' as const, properties: {} },
+      });
+      const pages: Record<string, { tools: unknown[]; nextCursor?: string }> = {
+        first: { tools: [tool('a')], nextCursor: 'page-2' },
+        'page-2': { tools: [tool('b')], nextCursor: 'page-3' },
+        'page-3': { tools: [tool('c')] },
+      };
+      const publishedEvents: NostrEvent[] = [];
+      const manager: AnnouncementManager = new AnnouncementManager(
+        createBaseOptions({
+          onPublishEvent: async (event) => {
+            publishedEvents.push(event);
+          },
+          onDispatchMessage: (msg) => {
+            if ('method' in msg && msg.method === 'tools/list') {
+              const cursor = (msg.params as { cursor?: string } | undefined)
+                ?.cursor;
+              void manager.handleAnnouncementResponse({
+                jsonrpc: '2.0',
+                id: 'announcement',
+                result: pages[cursor ?? 'first']!,
+              });
+            }
+          },
+        }),
+      );
+
+      await manager.handleAnnouncementResponse({
+        jsonrpc: '2.0',
+        id: 'announcement',
+        result: pages.first!,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(publishedEvents).toHaveLength(1);
+      expect(publishedEvents[0]!.kind).toBe(TOOLS_LIST_KIND);
+      expect(JSON.parse(publishedEvents[0]!.content)).toEqual({
+        tools: [tool('a'), tool('b'), tool('c')],
+      });
+    });
   });
 
   describe('getCapabilityTags', () => {
