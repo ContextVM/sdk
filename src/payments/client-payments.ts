@@ -142,6 +142,8 @@ type ProgressToken = string;
 type SyntheticProgressEntry = {
   stopAtMs: number;
   wireProgressToken: string | number;
+  /** Last progress value sent; MCP requires each notification to increase it. */
+  progress: number;
 };
 
 function supportsOnmessageWithContext(
@@ -253,7 +255,7 @@ export function withClientPayments(
         method: 'notifications/progress',
         params: {
           progressToken: entry.wireProgressToken,
-          progress: 0,
+          progress: ++entry.progress,
         },
       } as JSONRPCNotification);
     }
@@ -615,6 +617,7 @@ export function withClientPayments(
           syntheticProgress.set(token, {
             stopAtMs,
             wireProgressToken,
+            progress: 0,
           });
           ensureSchedulerStarted();
 
